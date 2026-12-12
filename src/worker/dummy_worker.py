@@ -70,7 +70,7 @@ def main() -> int:
         say("error", "oom", "GPU out of memory (simulated)")  # cvt1.10: was "CUDA" (Mac only now)
         return 2
     if args.simulate == "crash":
-        os.kill(os.getpid(), signal.SIGSEGV)
+        os.kill(os.getpid(), signal.SIGKILL)  # not SIGSEGV (cvt1.66): macOS shows a crash warning for that
     if args.simulate == "hang":
         while True:
             time.sleep(1)

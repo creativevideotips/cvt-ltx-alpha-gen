@@ -128,7 +128,7 @@ class JobTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             rc, _, status = self.run_job(root, frames, [[0, 3]], [[[0, 1.0]]] * 3, "crash")
             self.assertEqual((rc, status["state"]), (1, "failed"))
-            self.assertIn("signal 11", status["message"])
+            self.assertIn("signal 9", status["message"])
 
 
 class TrackerTest(unittest.TestCase):

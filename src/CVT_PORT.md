@@ -435,3 +435,39 @@ about Flame, Linux or NVIDIA, that part does not apply here.
   ponytail and hands survive, the curly hair is tighter, same time as an HD job. Labels renamed: Output
   "Pixel Spread + Matte Alpha" (was Decontaminated + Matte Alpha), "Pixel Spread Erode / Fade / Blur" (were
   Alpha Erode, Edge Fade, Edge Blur); param ids unchanged.
+- cvt1.66: "Render Range and Saved Output" group. First/Last Frame are now Render Start and Render End (same param ids
+  processFirstFrame/processLastFrame, so saved comps keep them), also in Fusion Studio, with "Set Render Start" and "Set
+  Render End" buttons that take the frame on screen. "Save Output" (and "Save After Process", off by default): a thread
+  runs `worker/save_output.py`, which has Fusion render this node over the range (`comp:Render`, hidden param saveToken);
+  render() leaves each whole, full-size frame of the output in a staging folder (`keepOutput`), and the script writes them
+  as half-float ZIP EXRs numbered by comp frame and adds one unconnected Loader at exactly those frames. From LTX Inpaint
+  Video (`fusion_link.py`, `exr.py`, `text_wrap.h`). Nothing on the node changes while Fusion renders.
+  Status is a box of several lines in Resolve and Fusion. With an input alpha that is blank on some frames, the Model Crop
+  field says on how many frames it arrived, and the log lists its shapes. Process still reads its frames in the button
+  press, as before: it also has to work on the Edit and Color pages, where no comp can render the node. The dummy
+  worker's simulated crash uses SIGKILL (SIGSEGV made macOS show "Python quit unexpectedly" during tests).
+- cvt1.67: "Save" menu (saveContent): Matte Only (default) writes the output's alpha in all four channels, 0.15 MB
+  instead of 2.78 MB per HD frame on a test shot; Picture + Matte is what cvt1.66 saved. With Matte Only the Loader goes
+  into a Matte Control whose Background is the node's own input. Outside the Loader's range that tool gives the whole
+  picture, opaque, so its Combine has keys: Combine Alpha on the saved frames, Clear around them (an expression makes a
+  Matte Control fail to render). Save After Process is ticked on new nodes; its param default stays off, so saved comps
+  don't start writing files. File numbers have 4 digits, more only if the last frame needs them.
+- cvt1.68: the tools Save Output adds go to the left of the node and 1.5 lower, ending 2 left of it and flowing right
+  toward the main chain (Chadwick's layout); further down when that place is taken. They used to go below the node.
+- cvt1.69: a green Subject Mask input (optional, the second input; Occlusion Mask moves to the third, pink in
+  Fusion): when connected its mask is used in place of the Source alpha for the crop, the guide, Black Out and
+  Multiply by Input Alpha, so no Matte Control is needed before the node. The same mask either way gives the same
+  matte (systest). Comps that use the Source alpha are unchanged; input names stay, so saved comps keep their wires.
+- cvt1.70: with a Subject or Occlusion Mask connected, Process reads the masks inside a render of the node
+  (worker/capture_masks.py, the Save Output token; the node keeps each frame's masks and passes the picture through),
+  then a second press makes the mattes with them. From a button press Fusion gave the Subject Mask on 1 of 17 frames
+  (2026-12-12). The token is cleared after that render. The masks are used once; a mask on screen that differs from
+  the one read means reading again. The test host now gives a mask input only inside a render, as Fusion does.
+- cvt1.71: one press. With a mask connected, the render that reads the masks keeps the picture too (each whole frame
+  as half floats in a temp folder, removed afterwards), and Process goes on from those frames on the capture thread:
+  no host progress bar there, and errors go to Status only. Without a mask, Process reads in the button press as
+  before. cvt1.70's two presses worked in Resolve (47 of 47 frames, 2026-12-12).
+- cvt1.72: after the render that Save Output and the mask reading ask for, the comp's render range and current frame
+  are put back. Fusion left them at the rendered frames (Fusion Studio 2026-12-12: 1001-1066 became 1020-1036, and the
+  next Process with Render Start/End at 0 would have covered only those; in Resolve the playhead moved). Tested on
+  cvt1.71 in Fusion Studio: one press with the Subject Mask, and the Occlusion Mask empty in the saved matte.

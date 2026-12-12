@@ -348,7 +348,7 @@ OfxStatus clipGetImage(OfxImageClipHandle clip, OfxTime time, const OfxRectD*, O
   }
   const int f = int(std::lround(time));
   if (f < 0 || f >= inst->frames()) return kOfxStatFailed;
-  Image* img = inst->makeSourceImage(f);
+  Image* img = inst->makeSourceImage(f, C(clip)->name);  // cvt1.69: an optional input has its own frames
   *image = H(&img->props);
   return kOfxStatOK;
 }
@@ -803,12 +803,24 @@ std::string Instance::getString(const std::string& name) {
 }
 bool Instance::enabled(const std::string& name) { return param(name).props.getInt(kOfxParamPropEnabled, 0, 1) != 0; }
 
-Image* Instance::makeSourceImage(int frame) {
+void Instance::connectClip(const std::string& clip, FrameSource src) {
+  auto it = effect_.clips.find(clip);
+  if (it == effect_.clips.end()) return;
+  if (src) extra_[clip] = std::move(src);
+  else extra_.erase(clip);
+  it->second->props.setInt(kOfxImageClipPropConnected, extra_.count(clip) ? 1 : 0);
+}
+
+Image* Instance::makeSourceImage(int frame, const std::string& clip) {
   auto img = std::make_unique<Image>();
   img->w = w_;
   img->h = h_;
   std::vector<float> top(size_t(w_) * h_ * 4);
-  src_(frame, w_, h_, top);
+  auto ex = extra_.find(clip);
+  // cvt1.70: as Fusion, a mask input outside a render of the node is blank (Fusion gives only the frame on screen).
+  if (ex != extra_.end() && output_) ex->second(frame, w_, h_, top);
+  else if (ex != extra_.end()) std::fill(top.begin(), top.end(), 0.0f);
+  else src_(frame, w_, h_, top);
   img->pixels.resize(top.size());
   for (int r = 0; r < h_; ++r)  // OFX rows are bottom-up
     std::memcpy(&img->pixels[size_t(h_ - 1 - r) * w_ * 4], &top[size_t(r) * w_ * 4], size_t(w_) * 16);

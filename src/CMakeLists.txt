@@ -128,6 +128,7 @@ add_custom_target(bundle_resources ALL
           ${BUNDLE_DIR}/Contents/Resources/worker/ltxag_worker
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/worker/dummy_worker.py
           ${CMAKE_SOURCE_DIR}/worker/job.py ${CMAKE_SOURCE_DIR}/worker/ltx_worker.py
+          ${CMAKE_SOURCE_DIR}/worker/save_output.py ${CMAKE_SOURCE_DIR}/worker/capture_masks.py
           ${BUNDLE_DIR}/Contents/Resources/worker/
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/helper
           ${BUNDLE_DIR}/Contents/Resources/helper

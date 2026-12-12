@@ -237,11 +237,15 @@ void closeMacDialogs() {
 
 // Presses Process, finds the job it launched and waits for it to end. `during` runs once per
 // poll while the job is running (e.g. to press Cancel). Returns the final status.
-Job runJob(Instance& in, double timeout, const std::function<void(Job&)>& during = nullptr) {
-  const auto before = jobFiles(in);
+// cvt1.71: `pressed` = Process was already pressed (with these jobs before it): only wait for the job.
+Job runJob(Instance& in, double timeout, const std::function<void(Job&)>& during = nullptr,
+           const std::set<std::string>* pressed = nullptr) {
+  const auto before = pressed ? *pressed : jobFiles(in);
   const size_t msgs = in.messages.size();
-  clearFakeUi();
-  in.press("process");
+  if (!pressed) {
+    clearFakeUi();
+    in.press("process");
+  }
   Job j;
   const double t0 = now();
   while (now() - t0 < 20 && j.id.empty()) {
@@ -382,6 +386,7 @@ struct Ctx {
     // checks them on their own.
     in->setDouble("alphaBlackClip", 0.0);
     in->setDouble("alphaWhiteClip", 1.0);
+    in->setBool("saveAfterProcess", false);  // cvt1.67: on for new nodes; it would ask a running Fusion
     if (dev) {
       in->setString("pythonPath", opt.jobPython);
       in->setBool("useDummy", opt.tier == "fast");
@@ -409,7 +414,8 @@ const std::vector<std::string> kExpectedParams = {
     "inputColour", "colourSpace", "process", "status", "showMarker", "precision", "unloadAfterRun", "headroomGB",
     "saveAsDefault", "viewLicence", "acceptLicence", "tokenCaption", "hfToken", "download", "modelDir",
     "existingModels", "setupStatus", "debugLogging", "collectLogs", "chunkSize", "chunkSizeMode", "mergeMode", "roiMargin",
-    "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "frameHoldMode", "alphaBlackClip", "alphaWhiteClip", "skipMemoryCheck", "processFirstFrame", "processLastFrame", "simSeconds",
+    "roiMaskOutside", "roiLimit", "roiInfo", "cacheDir", "cacheInfo", "purgeCache", "purgeAll", "frameHold", "frameHoldMode", "alphaBlackClip", "alphaWhiteClip", "skipMemoryCheck", "processFirstFrame", "processLastFrame", "setRenderStart", "setRenderEnd",
+    "saveAfterProcess", "saveContent", "saveOutput", "stopSaving", "saveFolder", "chooseSaveFolder", "saveToken", "simSeconds",
     "simulate", "simNeedGB", "pythonPath", "enforceGate", "autoRefresh", "useDummy", "initialized", "nodeId",
     "refreshTick", "roiState", "version"};
 
@@ -427,7 +433,13 @@ void testDescribe(Ctx& c) {
   CHECK(d.clips.count(kOfxImageEffectSimpleSourceClipName) && d.clips.count(kOfxImageEffectOutputClipName),
         "Source and Output clips");
   // cvt1.64: plus the optional Occlusion mask input (the ROI still comes from the Source alpha, decision 63).
-  CHECK(d.clips.size() == 3 && d.clips.count("Occlusion"), "Source, Output and the optional Occlusion mask");
+  // cvt1.69: and the optional Subject Mask (green in Fusion), used in place of the Source alpha.
+  CHECK(d.clips.size() == 4 && d.clips.count("Occlusion") && d.clips.count("SubjectMask"),
+        "Source, Output and the optional Subject and Occlusion masks");
+  if (d.clips.count("SubjectMask")) {
+    CHECK(d.clips["SubjectMask"]->props.getInt(kOfxImageClipPropOptional) == 1, "Subject Mask is optional");
+    CHECK(d.clips["SubjectMask"]->props.getInt(kOfxImageClipPropIsMask) == 1, "Subject Mask is a mask input");
+  }
   if (d.clips.count("Occlusion")) {
     CHECK(d.clips["Occlusion"]->props.getInt(kOfxImageClipPropOptional) == 1, "Occlusion is optional");
     CHECK(d.clips["Occlusion"]->props.getInt(kOfxImageClipPropIsMask) == 1, "Occlusion is a mask input");
@@ -471,6 +483,7 @@ void testCreate(Ctx& c) {
   Scene sc{320, 240, 9, AlphaMode::Opaque};
   auto in = c.host->createInstance(sc.w, sc.h, sc.n, sc.source());
   CHECK(in->getInt("initialized") == 1, "new node marked initialized");
+  CHECK(in->getInt("saveAfterProcess") == 1, "new node: Save After Process is on");
   const std::string id = in->getString("nodeId");
   CHECK(id.size() == 8 && id.find_first_not_of("0123456789abcdef") == std::string::npos, "nodeId is 8 hex: " + id);
   CHECK(in->echoes > 0, "the host echoed the plugin's setValues");
@@ -509,6 +522,7 @@ void testColourMigration(Ctx& c) {
   // A setup saved with the new param keeps it.
   c.host->savedValues = {{"initialized", 1}, {"inputColour", 1}};
   auto in = c.host->createInstance(sc.w, sc.h, sc.n, sc.source());
+  CHECK(in->getInt("saveAfterProcess") == 0, "a node saved before does not start saving by itself");
   c.host->savedValues.clear();
   CHECK(in->getInt("inputColour") == 1, "saved Bypass stays Bypass");
 }
@@ -789,6 +803,71 @@ void testRoi(Ctx& c) {
   checkMatte(in->render(8), sc, 8,
              [&](const float* s, int x, int y) { return inBox(x, y) ? luma(s) * std::min(1.0f, s[3]) : 0.0f; }, 4e-3f,
              "Multiply Result by ROI");
+  // cvt1.69: the same mask on the Subject Mask input of an opaque picture gives the same crop and matte.
+  {
+    const Rendered viaAlpha = in->render(8);
+    Scene opaque = sc;
+    opaque.alpha = AlphaMode::Opaque;
+    auto sub = c.node(opaque);
+    sub->connectClip("SubjectMask", sc.source());
+    sub->setBool("roiLimit", true);
+    c.readyConfig(sub.get());
+    // cvt1.70: the masks are read in a render of the node; cvt1.71: the picture too, and the job then starts by
+    // itself: one press.
+    const std::string dir = home() + "/capture", ask = dir + "/ask", script = dir + "/capture.sh";
+    mkdir(dir.c_str(), 0755);
+    std::ofstream(script) << "[ \"$3\" = --abort ] && exit 0\n"
+                          << "printf '%s\\n%s\\n%s\\n' \"$3\" \"$4\" \"$5\" > '" << ask << ".part'; mv '" << ask << ".part' '" << ask << "'\n"
+                          << "while [ ! -f '" << dir << "/drawn' ]; do sleep 0.05; done; rm '" << dir << "/drawn'\n"
+                          << "echo 'LTXAG DONE'\n";
+    setenv("LTXAG_TEST_CAPTURE", script.c_str(), 1);
+    std::string token;
+    int first = 0, last = -1;
+    const auto asked = [&] {
+      for (int i = 0; i < 100; ++i, sleepMs(50)) {
+        sub->pumpUi();
+        std::ifstream f(ask);
+        if (f >> token >> first >> last) {
+          f.close();
+          unlink(ask.c_str());
+          return true;
+        }
+      }
+      return false;
+    };
+    const auto status = [&](const std::string& until) {
+      for (int i = 0; i < 200 && !contains(sub->getString("status"), until); ++i, sleepMs(50)) sub->pumpUi();
+      return sub->getString("status");
+    };
+    const auto jobsBefore = jobFiles(*sub);
+    sub->press("process");
+    REQUIRE(asked(), "Process with a Subject Mask asks for a render first");
+    CHECK(first == 0 && last == sc.n - 1, "it asks for the range: " + std::to_string(first) + "-" + std::to_string(last));
+    CHECK(contains(sub->getString("status"), "Reading frames"), "status: " + sub->getString("status"));
+    CHECK(jobFiles(*sub) == jobsBefore, "no job before the render");
+    sub->setString("saveToken", token);
+    for (int f = first; f <= last; ++f) sub->render(f);
+    sub->setString("saveToken", "");
+    std::ofstream(dir + "/drawn") << "1\n";
+    Job js = runJob(*sub, c.jobTimeout(), nullptr, &jobsBefore);
+    REQUIRE(js.state == "done", "Subject Mask job " + js.state + " " + js.message);
+    CHECK(sub->getString("roiState") == in->getString("roiState"),
+          "Subject Mask crop " + sub->getString("roiState") + " = alpha crop " + in->getString("roiState"));
+    const Rendered viaMask = sub->render(8);
+    REQUIRE(viaMask.status == kOfxStatOK && viaMask.rgba.size() == viaAlpha.rgba.size(), "Subject Mask render");
+    float worst = 0.0f;
+    for (size_t i = 3; i < viaMask.rgba.size(); i += 4) worst = std::max(worst, std::fabs(viaMask.rgba[i] - viaAlpha.rgba[i]));
+    CHECK(worst < 1e-3f, "Subject Mask matte = alpha matte (worst " + std::to_string(worst) + ")");
+    // Each Process reads them again, and a render that never comes is reported, not a matte of nothing.
+    const auto jobsNow = jobFiles(*sub);
+    sub->press("process");
+    REQUIRE(asked(), "the next Process reads the frames again");
+    std::ofstream(dir + "/drawn") << "1\n";
+    CHECK(contains(status("Frames not read"), "0 of " + std::to_string(sc.n)), "no frames drawn: " + sub->getString("status"));
+    CHECK(jobFiles(*sub) == jobsNow, "no second job");
+    unsetenv("LTXAG_TEST_CAPTURE");
+    checkClean(*sub);
+  }
   in->setBool("roiLimit", false);
   // Black Out Outside ROI changes the matte: the old result no longer counts.
   in->setBool("roiMaskOutside", true);
@@ -823,6 +902,112 @@ void testRoi(Ctx& c) {
   auto e = c.node(empty);
   j = runJob(*e, c.jobTimeout());
   CHECK(j.state == "none" && contains(j.message, "source alpha is empty"), "empty alpha refused: " + j.message);
+}
+
+// cvt1.66: Render Start and End, and Save Output. The helper is a stand-in that has this host render, as Fusion does
+// for worker/save_output.py, then writes the files with that script's own write_take.
+void testSaveOutput(Ctx& c) {
+  c.readyConfig();
+  Scene sc{320, 240, 40, AlphaMode::Opaque};
+  auto in = c.node(sc);
+  c.readyConfig(in.get());
+  const std::string dir = home() + "/save", note_ = dir + "/ask", out = dir + "/out", script = dir + "/save.sh";
+  mkdir(dir.c_str(), 0755);
+  std::ofstream(script) << "[ \"$3\" = --abort ] && { touch '" << dir << "/aborted'; exit 0; }\n"
+                        << "printf '%s\\n%s\\n%s\\n%s\\n%s\\n' \"$3\" \"$4\" \"$5\" \"$7\" \"$8\" > '" << note_ << ".part'; mv '" << note_
+                        << ".part' '" << note_ << "'\n"
+                        << "while [ ! -f '" << dir << "/drawn' ]; do sleep 0.05; done; rm '" << dir << "/drawn'\n"
+                        << "exec '" << c.opt.jobPython << "' -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import save_output as s\n"
+                        << "try: print(\"LTXAG DONE\", s.write_take(sys.argv[2], sys.argv[3], \"sh010\", int(sys.argv[4]), int(sys.argv[5]), (320, 240)))\n"
+                        << "except RuntimeError as e: print(\"LTXAG PROBLEM Not saved:\", e)' '" << c.opt.bundle
+                        << "/Contents/Resources/worker' \"$7\" '" << out << "' \"$4\" \"$5\"\n";
+  setenv("LTXAG_TEST_SAVE", script.c_str(), 1);
+  std::string token, staging, what;
+  int first = 0, last = -1;
+  const auto asked = [&] {  // waits for the helper's request
+    for (int i = 0; i < 100; ++i, sleepMs(50)) {
+      in->pumpUi();
+      std::ifstream f(note_);
+      if (f >> token >> first >> last >> staging >> what) {
+        f.close();
+        unlink(note_.c_str());
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto status = [&](const std::string& until) {
+    for (int i = 0; i < 200 && !contains(in->getString("status"), until); ++i, sleepMs(50)) in->pumpUi();
+    return in->getString("status");
+  };
+
+  in->press("saveOutput");
+  CHECK(contains(in->getString("status"), "has no matte"), "Save Output before Process: " + in->getString("status"));
+  in->setInt("processFirstFrame", 10);
+  in->setInt("processLastFrame", 21);
+  Job j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done" && jsonField(j.json, "frames_done") == "12", "frames 10-21 only: " + j.state + " " + jsonField(j.json, "frames_done"));
+  CHECK(!exists(note_), "nothing is saved with Save After Process off");
+  checkFailed(in->render(9), "a frame outside the range");
+
+  in->press("saveOutput");
+  REQUIRE(asked(), "Save Output asks for a render");
+  CHECK(what == "matte", "Matte Only by default: " + what);
+  CHECK(first == 10 && last == 21, "it asks for the range: " + std::to_string(first) + "-" + std::to_string(last));
+  in->render(15);  // the viewer, without the token
+  CHECK(!exists(staging + "/15.raw"), "a render without the token is not kept");
+  in->setString("saveToken", token);
+  Rendered r12;
+  for (int f = last; f >= first; --f) {
+    const Rendered r = in->render(f);
+    if (f == 12) r12 = r;
+  }
+  {
+    std::ifstream f(staging + "/12.raw", std::ios::binary);
+    int32_t area[4] = {};
+    f.read(reinterpret_cast<char*>(area), sizeof area);
+    std::vector<__fp16> px(size_t(sc.w) * sc.h * 4);
+    f.read(reinterpret_cast<char*>(px.data()), std::streamsize(px.size() * 2));
+    REQUIRE(bool(f) && area[0] == 0 && area[1] == 0 && area[2] == sc.w && area[3] == sc.h, "the whole frame is kept");
+    float worst = 0;
+    for (size_t i = 0; i < px.size(); ++i) worst = std::max(worst, std::fabs(float(px[i]) - r12.rgba[i]));
+    CHECK(worst < 1e-3f, "the file is what the node shows, top-down: " + std::to_string(worst));
+  }
+  std::ofstream(dir + "/drawn") << "1\n";
+  CHECK(contains(status("sh010"), "sh010_LTXAlpha_v001"), "status: " + in->getString("status"));
+  CHECK(listDir(out + "/sh010_LTXAlpha_v001").size() == 12 && exists(out + "/sh010_LTXAlpha_v001/sh010_LTXAlpha_v001.0010.exr"),
+        "12 files, numbered as the comp");
+  sleepMs(200);
+  CHECK(!exists(staging), "the staging folder is gone");
+
+  // Save After Process, and a frame that is never drawn.
+  in->setBool("saveAfterProcess", true);
+  j = runJob(*in, c.jobTimeout());
+  REQUIRE(j.state == "done" && asked(), "Save After Process starts by itself");
+  in->press("process");
+  CHECK(contains(in->getString("status"), "Still saving"), "Process waits for the save: " + in->getString("status"));
+  in->setString("saveToken", token);
+  for (int f = first; f < last; ++f) in->render(f);
+  std::ofstream(dir + "/drawn") << "1\n";
+  CHECK(contains(status("Not saved"), "11 of 12"), "a missing frame: " + in->getString("status"));
+  CHECK(listDir(out).size() == 1, "nothing half saved");
+  in->setBool("saveAfterProcess", false);
+
+  in->press("saveOutput");
+  REQUIRE(asked(), "a third save");
+  in->press("stopSaving");
+  CHECK(contains(status("Stopped"), "Stopped"), "Stop Saving: " + in->getString("status"));
+  for (int i = 0; i < 60 && !exists(dir + "/aborted"); ++i) sleepMs(50);
+  CHECK(exists(dir + "/aborted"), "Stop Saving ends Fusion's render");
+  CHECK(!exists(staging), "the staging folder is gone after Stop Saving");
+
+  in->setInt("outputMode", 2);
+  in->press("saveOutput");
+  CHECK(contains(in->getString("status"), "Overlay"), "Overlay is not saved: " + in->getString("status"));
+  in->press("setRenderStart");
+  CHECK(in->getInt("processFirstFrame") == 0, "Set Render Start takes the frame on screen");
+  unsetenv("LTXAG_TEST_SAVE");
+  checkClean(*in);
 }
 
 void testCancel(Ctx& c) {
@@ -1237,7 +1422,7 @@ int main(int argc, char** argv) {
   const std::vector<Test> fast = {
       {"describe", testDescribe},     {"create_instance", testCreate},   {"colour_migration", testColourMigration},   {"gate", testGate},
       {"not_processed", testNotProcessed}, {"process_chunks_merge_purge", testProcess},
-      {"roi", testRoi},               {"cancel", testCancel},            {"failures", testFailures},
+      {"roi", testRoi},  {"save_output", testSaveOutput},               {"cancel", testCancel},            {"failures", testFailures},
       {"too_large", testTooLarge},    {"memory_warning", testMemoryWarning}, {"save_default", testDefaults}, {"mac_fp8_refused", testMacFp8},
       {"weights", testWeights},
       {"no_apple_tools", testNoAppleTools}, {"file_permissions", testFilePermissions}, {"collect_logs", testCollectLogs}};

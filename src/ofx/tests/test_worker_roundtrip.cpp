@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
     runWorker({py, "-I", "-B", script, "--in", in.path(), "--chunks", "0:1", "--out-prefix", out.path(), "--seconds", "0.1",
                "--simulate", "crash"},
               lines, status);
-    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "crash status %d", status);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "crash status %d", status);
   }
 
   // 4. Cancel: a hanging worker is killed promptly.

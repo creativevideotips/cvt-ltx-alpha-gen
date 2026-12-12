@@ -25,6 +25,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -47,6 +48,7 @@
 #include "ofxsSupportPrivate.h"
 #include "platform.h"
 #include "process.h"
+#include "text_wrap.h"
 #include "roi.h"
 #include "decontam.h"  // cvt1.59
 #include "transport.h"
@@ -194,12 +196,22 @@ constexpr const char* kPWeights = "weightsMode";  // cvt1.53: Auto, 16-bit, 8-bi
 constexpr const char* kPCropScale = "cropScale";  // cvt1.65: Off, 2x, 3x
 constexpr const char* kPFirstFrame = "processFirstFrame";  // cvt1.35, Resolve only
 constexpr const char* kPLastFrame = "processLastFrame";    // cvt1.35, Resolve only
+// [Render Range and Saved Output] - cvt1.66 (with the two above, now shown in Fusion Studio too)
+constexpr const char* kPFirstHere = "setRenderStart";
+constexpr const char* kPLastHere = "setRenderEnd";
+constexpr const char* kPSaveAfter = "saveAfterProcess";
+constexpr const char* kPSave = "saveOutput";
+constexpr const char* kPSaveWhat = "saveContent";  // cvt1.67
+constexpr const char* kPStopSave = "stopSaving";
+constexpr const char* kPSaveFolder = "saveFolder";
+constexpr const char* kPChooseSave = "chooseSaveFolder";
 // [ROI]
 constexpr const char* kPRoiMargin = "roiMargin";
 constexpr const char* kPRoiMask = "roiMaskOutside";
 constexpr const char* kPRoiGuide = "roiGuide";  // cvt1.63
 constexpr const char* kPRoiGuideGrow = "roiGuideGrow";  // cvt1.64
 constexpr const char* kExcludeClip = "Occlusion";  // cvt1.64: optional mask input, shown as Occlusion Mask
+constexpr const char* kSubjectClip = "SubjectMask";  // cvt1.69: optional green input, used in place of the Source alpha
 constexpr int kGuideGrowDefault = 20;
 constexpr const char* kPRoiLimit = "roiLimit";
 constexpr const char* kPRoiInfo = "roiInfo";
@@ -222,6 +234,7 @@ constexpr const char* kPInitialized = "initialized";
 constexpr const char* kPNodeId = "nodeId";
 constexpr const char* kPCreditPort = "creditPort";  // cvt1.24: its change means Fusion's Reset
 constexpr const char* kPRefreshTick = "refreshTick";
+constexpr const char* kPSaveToken = "saveToken";  // cvt1.66: set by save_output.py; a change makes Fusion draw again
 constexpr const char* kPRoiState = "roiState";
 constexpr const char* kPCanvas = "canvasState";  // CVT port (cvt1.07): the canvas of the last Process
 constexpr const char* kPColour = "colourSpace";  // the old Input Colour dropdown (hidden)
@@ -505,6 +518,7 @@ struct RoiState {
   bool guide = false;    // cvt1.63: Guide With Alpha was on (the alpha steered the model)
   bool exclude = false;  // cvt1.64: the Occlusion Mask was taken out of the guide
   int scale = 1;         // cvt1.65: Crop Scale used (1, 2 or 3)
+  int blank = 0;         // cvt1.66: frames whose input alpha was empty (not saved with the state)
   std::string settings;  // roiSettings() at that time; a mismatch means "reprocess"
 };
 
@@ -607,6 +621,13 @@ void placeOnCanvas(const OFX::Image& img, const Canvas& c, std::vector<float>& b
 
 // cvt1.64: a mask image (the Occlusion Mask input) on the canvas: c.w * c.h floats, rows top-down, 0
 // outside the image. Alpha-only images give their value, RGBA their alpha, RGB their luma.
+// cvt1.70: one frame of a mask input, as the node drew it: only the area where it isn't empty, 16-bit, rows
+// bottom-up as OFX has them. An empty area is a blank frame.
+struct MaskFrame {
+  OfxRectI b{0, 0, 0, 0};
+  std::vector<uint16_t> v;
+};
+
 void maskOnCanvas(const OFX::Image& img, const Canvas& c, std::vector<float>& out) {
   out.assign(size_t(c.w) * c.h, 0.0f);
   if (img.getPixelDepth() != OFX::eBitDepthFloat) return;
@@ -624,6 +645,43 @@ void maskOnCanvas(const OFX::Image& img, const Canvas& c, std::vector<float>& ou
   }
 }
 
+// cvt1.70: a mask image as a MaskFrame, the values as maskOnCanvas takes them.
+MaskFrame maskFrameOf(const OFX::Image& img) {
+  MaskFrame out;
+  if (img.getPixelDepth() != OFX::eBitDepthFloat) return out;
+  const OfxRectI b = img.getBounds();
+  const int comps = componentsOf(img);
+  if (comps < 1 || b.x2 <= b.x1 || b.y2 <= b.y1) return out;
+  const auto value = [&](int x, int y) {
+    const float* p = static_cast<const float*>(img.getPixelAddress(x, y));
+    const float v = comps == 1 ? p[0] : comps == 4 ? p[3] : 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
+    return std::min(1.0f, std::max(0.0f, v));
+  };
+  int x1 = b.x2, y1 = b.y2, x2 = b.x1, y2 = b.y1;
+  for (int y = b.y1; y < b.y2; ++y)
+    for (int x = b.x1; x < b.x2; ++x)
+      if (value(x, y) * 65535.0f >= 0.5f) x1 = std::min(x1, x), x2 = std::max(x2, x + 1), y1 = std::min(y1, y), y2 = std::max(y2, y + 1);
+  if (x2 <= x1) return out;
+  out.b = {x1, y1, x2, y2};
+  out.v.resize(size_t(x2 - x1) * (y2 - y1));
+  for (int y = y1; y < y2; ++y)
+    for (int x = x1; x < x2; ++x) out.v[size_t(y - y1) * (x2 - x1) + (x - x1)] = uint16_t(std::lround(value(x, y) * 65535.0f));
+  return out;
+}
+
+// cvt1.70: a MaskFrame on the canvas, top-down, as maskOnCanvas.
+void maskFrameOnCanvas(const MaskFrame& m, const Canvas& c, std::vector<float>& out) {
+  out.assign(size_t(c.w) * c.h, 0.0f);
+  const int w = m.b.x2 - m.b.x1;
+  const int x0 = std::max(m.b.x1, c.x), x1 = std::min(m.b.x2, c.x + c.w);
+  if (x0 >= x1) return;
+  for (int y = std::max(m.b.y1, c.y); y < std::min(m.b.y2, c.y + c.h); ++y) {
+    const uint16_t* p = m.v.data() + size_t(y - m.b.y1) * w + (x0 - m.b.x1);
+    float* q = out.data() + size_t(c.y + c.h - 1 - y) * c.w + (x0 - c.x);
+    for (int x = x0; x < x1; ++x) *q++ = float(*p++) / 65535.0f;
+  }
+}
+
 // cvt1.64: how much of the matte the Occlusion Mask cuts: nothing below 0.5, all at 0.98 and above, so the
 // soft edge between the subject and the excluded thing stays LTX's.
 inline float excludeCut(float e) {
@@ -632,6 +690,54 @@ inline float excludeCut(float e) {
 }
 
 std::atomic<unsigned> gJobSeq{0};
+
+constexpr size_t kStatusColumns = 48;        // cvt1.66: about what the Inspector's box shows
+constexpr long kSaveQuietSeconds = 300;      // no frame drawn for this long ends Save Output; a heavy comp is slow
+
+long nowSeconds() {
+  return long(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// cvt1.66: Save Output: the frames Fusion draws of this node for worker/save_output.py, kept as files in `dir`. Found
+// by token and not by node, because the host may render on a copy of the node.
+struct SaveRun {
+  std::string dir;
+  int first = 0, last = -1;
+  std::atomic<bool> stop{false};
+  std::atomic<long> answered{0};
+  std::atomic<int> kept{0};
+  std::mutex m;
+  std::string problem;
+};
+std::mutex gSaveMutex;
+std::map<std::string, std::shared_ptr<SaveRun>> gSaves;
+std::atomic<int> gSaving{0};
+
+// cvt1.70: Process reads the Subject and Occlusion Masks inside a render of the node, which Fusion asks for with the
+// same token param as Save Output: from a button press it gives a mask input only at the frame on screen (logged
+// 2026-12-12: 1 of 17 frames).
+struct CaptureRun {
+  int first = 0, last = -1;
+  bool subject = false, occlusion = false;
+  std::atomic<bool> stop{false};
+  std::atomic<long> answered{0};
+  std::mutex m;
+  std::map<int, MaskFrame> subjectFrames, occlusionFrames;
+  // cvt1.71: the picture too, so Process goes on from this render with one press: each frame in `dir` as
+  // <frame>.raw (its area as 4 int32, then RGBA half floats, rows bottom-up), and its area here.
+  std::string dir;
+  std::map<int, OfxRectI> pictureBounds;
+  std::string problem;
+  bool complete() {
+    std::lock_guard<std::mutex> lock(m);
+    const size_t n = size_t(last - first + 1);
+    return (!subject || subjectFrames.size() == n) && (!occlusion || occlusionFrames.size() == n) &&
+           pictureBounds.size() == n;
+  }
+};
+std::map<std::string, std::shared_ptr<CaptureRun>> gCaptures;  // under gSaveMutex
+std::atomic<int> gCapturing{0};
+thread_local bool tOffAction = false;  // cvt1.71: Process going on from a render, on the capture thread
 
 class AlphaGenEffect : public OFX::ImageEffect {
  public:
@@ -642,6 +748,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       exclude_ = fetchClip(kExcludeClip);  // cvt1.64
     } catch (const std::exception&) {
       exclude_ = nullptr;
+    }
+    try {
+      subject_ = fetchClip(kSubjectClip);  // cvt1.69
+    } catch (const std::exception&) {
+      subject_ = nullptr;
     }
     chunkSize_ = fetchChoiceParam(kPChunkSize);
     weights_ = fetchChoiceParam(kPWeights);  // cvt1.53
@@ -696,6 +807,10 @@ class AlphaGenEffect : public OFX::ImageEffect {
     initialized_ = fetchBooleanParam(kPInitialized);
     nodeIdParam_ = fetchStringParam(kPNodeId);
     refreshTick_ = fetchIntParam(kPRefreshTick);
+    saveToken_ = fetchStringParam(kPSaveToken);  // cvt1.66
+    saveAfter_ = fetchBooleanParam(kPSaveAfter);
+    saveFolder_ = fetchStringParam(kPSaveFolder);
+    saveWhat_ = fetchChoiceParam(kPSaveWhat);  // cvt1.67
 
     try {
       nodeIdParam_->getValue(nodeId_);
@@ -722,6 +837,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         // delivers them, which the model expects display-referred).
         const bool resolve = hostIsBlackmagic();
         colourMode_->setValue(resolve ? kColourBypass : kColourAuto);
+        saveAfter_->setValue(true);  // cvt1.67: new nodes only; nodes saved before don't start writing files
         roiGuide_->setValue(true);  // cvt1.63: new nodes guide the model with the input alpha
         initialized_->setValue(true);
         LOGI("new node: defaults [%s] precision=%s headroom=%.1f unload=%d input colour=%s",
@@ -766,7 +882,12 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
   ~AlphaGenEffect() override {
     LogScope scope(nodeId_);
+    closing_ = true;  // first: the watcher starts a save when a job is done
     stopWatcher();
+    saveStop_ = true;
+    if (saver_.joinable()) saver_.join();
+    captureStop_ = true;  // cvt1.70
+    if (capturer_.joinable()) capturer_.join();
     stopSetupWatcher();
     stopChoosingFolder();
     LOGI("destroyInstance %p", static_cast<void*>(this));
@@ -1008,6 +1129,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       LOGE("render t=%g: host returned no output image", args.time);
       OFX::throwSuiteStatusException(kOfxStatFailed);
     }
+    if (gCapturing > 0 && captureMasks(args, *out)) return;  // cvt1.70
     std::vector<float> matte;
     std::string message, caption;
     bool passThrough = false;  // never processed: source + white matte (decision 71)
@@ -1060,7 +1182,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
           matte.resize(half.size());
           halfToFloat(half.data(), matte.data(), matte.size());
           applyAlphaClip(matte);  // cvt1.26, before the ROI limit so the input alpha's edges stay soft
-          applyRoiLimit(*src, cv, matte);
+          applyRoiLimit(args.time, *src, cv, matte);
           applyExclude(args.time, cv, matte);  // cvt1.64
         } else if (!pictureChanged && isPending(root, key)) {
           message = "Processing: this frame is not ready yet.";
@@ -1202,6 +1324,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         if (comps == 4) *px++ = (outMode == kOutOverlay && !loud) ? 1.0f : v;
       }
     }
+    if (gSaving > 0) keepOutput(args, *out, realMatte && !loud, caption);  // cvt1.66
     try {
       if (hostIsBlackmagic()) {
         // cvt1.33/1.36: Fusion and Resolve refuse persistent messages (setting and clearing), which
@@ -1227,6 +1350,412 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
  private:
+  // cvt1.66: part of a render: leaves this finished frame in the staging folder if Save Output asked for it. Only a
+  // whole frame at full size counts, since the viewer can ask for less at the same time.
+  void keepOutput(const OFX::RenderArguments& args, const OFX::Image& out, bool good, const std::string& caption) {
+    std::string token;
+    saveToken_->getValue(token);
+    std::shared_ptr<SaveRun> run;
+    {
+      std::lock_guard<std::mutex> lock(gSaveMutex);
+      const auto it = gSaves.find(token);
+      if (it == gSaves.end()) return;
+      run = it->second;
+    }
+    const int f = int(std::lround(args.time));
+    if (run->stop || f < run->first || f > run->last || std::fabs(args.time - f) > 1e-3) return;
+    run->answered = nowSeconds();
+    const auto fail = [&](const std::string& why) {
+      std::lock_guard<std::mutex> lock(run->m);
+      if (run->problem.empty()) run->problem = why;
+    };
+    if (!good) return fail("frame " + std::to_string(f) + " has no matte (" + caption + ")");
+    const OfxRectD whole = dst_->getRegionOfDefinition(args.time);
+    const OfxRectI& win = args.renderWindow;
+    const OfxRectI b = out.getBounds();
+    const int x1 = std::max(win.x1, b.x1), y1 = std::max(win.y1, b.y1), x2 = std::min(win.x2, b.x2), y2 = std::min(win.y2, b.y2);
+    if (std::fabs(args.renderScale.x - 1.0) > 1e-6 || std::fabs(args.renderScale.y - 1.0) > 1e-6 || x1 > std::ceil(whole.x1) ||
+        y1 > std::ceil(whole.y1) || x2 < std::floor(whole.x2) || y2 < std::floor(whole.y2)) {
+      LOGI("save: frame %d came at scale %g, %d,%d to %d,%d of %g,%g to %g,%g: not used", f, args.renderScale.x, x1, y1, x2, y2,
+           whole.x1, whole.y1, whole.x2, whole.y2);
+      return;
+    }
+    if (componentsOf(out) != 4) return fail("the host asked for a picture without alpha");
+    const int w = x2 - x1, h = y2 - y1;
+    if (w <= 0 || h <= 0) return fail("frame " + std::to_string(f) + " is empty");
+    std::vector<uint16_t> half(size_t(w) * h * 4);
+    for (int y = 0; y < h; ++y)  // top-down
+      floatToHalf(static_cast<const float*>(out.getPixelAddress(x1, y2 - 1 - y)), half.data() + size_t(y) * w * 4, size_t(w) * 4);
+    const std::string path = run->dir + "/" + std::to_string(f) + ".raw", part = path + ".part";
+    {
+      std::ofstream o(part, std::ios::binary);
+      const int32_t area[4] = {x1, y1, x2, y2};
+      o.write(reinterpret_cast<const char*>(area), sizeof area);
+      o.write(reinterpret_cast<const char*>(half.data()), std::streamsize(half.size() * 2));
+      o.flush();
+      if (!o) {
+        unlink(part.c_str());
+        return fail("there is no room for the frames in " + run->dir);
+      }
+    }
+    if (rename(part.c_str(), path.c_str()) == 0) ++run->kept;
+  }
+
+  // cvt1.66: the frames Process and Save Output take: the comp's, limited to Render Start and Render End.
+  bool wantedRange(int& first, int& last, std::string& err) {
+    if (!compRange(first, last)) return err = "The clip and the comp's frame range do not overlap.", false;
+    int wantFirst = 0, wantLast = 0;
+    firstFrame_->getValue(wantFirst);
+    lastFrame_->getValue(wantLast);
+    const int clipFirst = first, clipLast = last;
+    if (!limitRange(first, last, wantFirst, wantLast)) {
+      err = "Render Start and Render End don't fit this clip's frames (" + std::to_string(clipFirst) + "-" +
+            std::to_string(clipLast) + ").";
+      return false;
+    }
+    if (wantFirst > 0 || wantLast > 0)
+      LOGI("range: Render Start/End %d/%d: frames %d-%d of %d-%d", wantFirst, wantLast, first, last, clipFirst, clipLast);
+    return true;
+  }
+
+  void saveOutputPressed() {
+    if (jobActive()) return error("Wait until the mattes are done, then save.");
+    if (onEditOrColorPage()) return error("Save Output works on the Fusion page and in Fusion Studio only.");
+    int first = 0, last = -1;
+    std::string err;
+    if (!wantedRange(first, last, err)) return error(err);
+    const int missing = processedBefore() ? firstFrameWithoutMatte(first, last) : first;
+    if (missing != kNoFrame)
+      return error("Frame " + std::to_string(missing) + " has no matte. Process first, or set Render Start and Render End to "
+                   "the frames you processed.");
+    startSaving(first, last, "");
+  }
+
+  // Runs worker/save_output.py, which has Fusion render this node, writes the files and adds the Loader. Returns at
+  // once. Called from a button press, or from the watcher when a job is done. `before` stays at the front of Status.
+  void startSaving(int first, int last, const std::string& before) {
+    if (closing_) return;
+    if (saving_.exchange(true)) return setIfChanged(status_, "Already saving: wait, or press Stop Saving.");
+    if (saver_.joinable()) saver_.join();  // the last one, which is done
+    saveStop_ = false;
+    std::string folder, node;
+    saveFolder_->getValue(folder);
+    nodeIdParam_->getValue(node);  // the saved one: it is what the script looks for
+    const UserConfig cfg = loadUserConfig();
+    const std::string python = cfg.count("ltx_python") ? cfg.at("ltx_python") : "";
+    if (outputMode() == kOutOverlay || python.empty()) {
+      saving_ = false;
+      // cvt1.67: after Process only in Status: that is not a button press, so no box pops up
+      const auto tell = [&](const std::string& text) { before.empty() ? error(text) : setIfChanged(status_, text); };
+      return tell(before + (python.empty() ? "Not saved: the LTX runtime is not installed (see Setup)."
+                                            : "Not saved: Output is on Overlay, which is only a preview. Choose another Output."));
+    }
+    setIfChanged(status_, before + "Saving " + std::to_string(last - first + 1) + " frames. Fusion renders them now, so don't play "
+                                   "or scrub until this changes.");
+    int what = 0;
+    saveWhat_->getValue(what);
+    const bool matte = what == 0, multiply = postMultiply();
+    const std::string hint = matte && outputMode() == kOutDecontam
+                                 ? " Only the matte: for Pixel Spread's picture too, set Save to Picture + Matte."
+                                 : "";
+    saver_ = std::thread([this, first, last, before, folder, node, python, matte, multiply, hint] {
+      LogScope scope(node);
+      std::string text;
+      const bool good = runSave(first, last, folder, node, python, matte, multiply, text);
+      if (good) text += hint;
+      if (!closing_) setIfChanged(status_, before + text);
+      LOGI("save: %s: %s", good ? "done" : "FAILED", text.c_str());
+      saving_ = false;
+    });
+  }
+
+  // On its own thread. It changes nothing on the node while Fusion renders: that crashed Resolve in LTX Inpaint Video.
+  bool runSave(int first, int last, const std::string& folder, const std::string& node, const std::string& python,
+               bool matte, bool multiply, std::string& text) {
+    const std::string token = randomId() + "-" + std::to_string(gJobSeq++);
+    auto run = std::make_shared<SaveRun>();
+    run->dir = stagingDir() + "/ltxag_save_" + token;
+    run->first = first, run->last = last, run->answered = nowSeconds();
+    if (mkdir(run->dir.c_str(), 0700) != 0) return text = "Not saved: could not make " + run->dir + ".", false;
+    {
+      std::lock_guard<std::mutex> lock(gSaveMutex);
+      gSaves[token] = run;
+    }
+    ++gSaving;
+    const char* test = std::getenv("LTXAG_TEST_SAVE");  // the system test's host renders by itself
+    std::vector<std::string> command = {python, "-I", "-B", resourcesDir() + "/worker/save_output.py"};
+    if (test) command = {"/bin/sh", test};
+    const std::string host = hostIsResolve() ? "resolve" : "fusion";
+    auto argv = command;
+    for (const std::string& a : {host, node, token, std::to_string(first), std::to_string(last), folder, run->dir,
+                                std::string(matte ? "matte" : "picture"), std::string(multiply ? "1" : "0")}) argv.push_back(a);
+    WorkerProcess proc;
+    std::string said, err;
+    const bool started = proc.start(argv, cleanEnvironment(), err);
+    bool running = started;
+    std::vector<std::string> lines;
+    while (running && err.empty()) {
+      lines.clear();
+      running = proc.readLines(200, lines);
+      for (const std::string& l : lines)
+        if (l.rfind("LTXAG ", 0) == 0) said = l.substr(6);
+      if (run->kept >= last - first + 1) run->answered = nowSeconds();  // all drawn: the files take their time
+      if (saveStop_) err = "Stopped.";
+      else if (nowSeconds() - run->answered > kSaveQuietSeconds) err = "Fusion drew nothing for 5 minutes.";
+    }
+    run->stop = true;
+    if (started) {
+      if (running) {
+        proc.kill();
+        for (const std::string& a : {host, node, std::string("--abort")}) command.push_back(a);  // the render goes on without it
+        std::string ignored;
+        launchDetached(command, cleanEnvironment(), ignored);
+      }
+      proc.wait();
+    }
+    {
+      std::lock_guard<std::mutex> lock(gSaveMutex);
+      gSaves.erase(token);
+    }
+    --gSaving;
+    for (int f = first; f <= last; ++f)
+      for (const char* end : {".raw", ".raw.part"}) unlink((run->dir + "/" + std::to_string(f) + end).c_str());
+    rmdir(run->dir.c_str());
+    LOGI("save: frames %d-%d, %d drawn; %s %s", first, last, int(run->kept), said.c_str(), err.c_str());
+    std::lock_guard<std::mutex> lock(run->m);
+    if (!err.empty()) return text = "Not saved: " + err, false;
+    if (said.rfind("DONE ", 0) == 0) return text = said.substr(5), true;
+    if (!run->problem.empty()) return text = "Not saved: " + run->problem + ".", false;
+    text = said.rfind("PROBLEM ", 0) == 0 ? said.substr(8) : "Not saved: the helper stopped early, see the log.";
+    return false;
+  }
+
+  // cvt1.70: part of a render that capture_masks.py asked for: keeps this frame's Subject and Occlusion Masks and
+  // passes the picture through. Returns false when the render isn't one of those.
+  bool captureMasks(const OFX::RenderArguments& args, OFX::Image& out) {
+    std::string token;
+    saveToken_->getValue(token);
+    std::shared_ptr<CaptureRun> run;
+    {
+      std::lock_guard<std::mutex> lock(gSaveMutex);
+      const auto it = gCaptures.find(token);
+      if (it == gCaptures.end()) return false;
+      run = it->second;
+    }
+    const int f = int(std::lround(args.time));
+    if (run->stop || f < run->first || f > run->last || std::fabs(args.time - f) > 1e-3) return false;
+    if (std::fabs(args.renderScale.x - 1.0) > 1e-6 || std::fabs(args.renderScale.y - 1.0) > 1e-6) {
+      LOGI("masks: frame %d came at scale %g: not used", f, args.renderScale.x);
+      return false;
+    }
+    const auto read = [&](OFX::Clip* clip, const char* what) {
+      std::unique_ptr<OFX::Image> m;
+      try {
+        m.reset(clip->fetchImage(args.time));
+      } catch (const std::exception& e) {
+        LOGW("masks: %s fetchImage(%d) threw: %s", what, f, e.what());
+      }
+      if (!m) LOGW("masks: no %s image at frame %d: taken as blank", what, f);
+      return m ? maskFrameOf(*m) : MaskFrame();
+    };
+    MaskFrame sub, occ;
+    if (run->subject && subjectOn()) sub = read(subject_, "Subject Mask");
+    if (run->occlusion && exclude_ && exclude_->isConnected()) occ = read(exclude_, "Occlusion Mask");
+    std::unique_ptr<OFX::Image> src(src_->fetchImage(args.time));
+    // cvt1.71: the whole picture, as Process would have read it.
+    const auto fail = [&](const std::string& why) {
+      std::lock_guard<std::mutex> lock(run->m);
+      if (run->problem.empty()) run->problem = why;
+    };
+    if (!src) {
+      fail("frame " + std::to_string(f) + " has no picture");
+    } else if (src->getPixelDepth() != OFX::eBitDepthFloat) {
+      fail("only 32-bit float images are supported");
+    } else {
+      const OfxRectI b = src->getBounds();
+      const OfxRectD whole = src_->getRegionOfDefinition(args.time);
+      const int comps = componentsOf(*src);
+      if (b.x1 > std::ceil(whole.x1) || b.y1 > std::ceil(whole.y1) || b.x2 < std::floor(whole.x2) || b.y2 < std::floor(whole.y2)) {
+        LOGI("masks: frame %d came as %d,%d to %d,%d of %g,%g to %g,%g: not used", f, b.x1, b.y1, b.x2, b.y2, whole.x1,
+             whole.y1, whole.x2, whole.y2);
+        return false;
+      }
+      const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+      std::vector<uint16_t> half(size_t(std::max(w, 0)) * std::max(h, 0) * 4);
+      std::vector<float> row(size_t(std::max(w, 0)) * 4);
+      for (int y = 0; y < h && comps >= 3; ++y) {
+        const float* p = static_cast<const float*>(src->getPixelAddress(b.x1, b.y1 + y));
+        for (int x = 0; x < w; ++x)
+          for (int k = 0; k < 4; ++k) row[size_t(x) * 4 + k] = k < comps ? p[size_t(x) * comps + k] : 1.0f;
+        floatToHalf(row.data(), half.data() + size_t(y) * w * 4, row.size());
+      }
+      const std::string path = run->dir + "/" + std::to_string(f) + ".raw", part = path + ".part";
+      std::ofstream o(part, std::ios::binary);
+      const int32_t area[4] = {b.x1, b.y1, b.x2, b.y2};
+      o.write(reinterpret_cast<const char*>(area), sizeof area);
+      o.write(reinterpret_cast<const char*>(half.data()), std::streamsize(half.size() * 2));
+      o.close();
+      if (!o) {
+        unlink(part.c_str());
+        fail("there is no room for the frames in " + run->dir);
+      } else if (rename(part.c_str(), path.c_str()) == 0) {
+        std::lock_guard<std::mutex> lock(run->m);
+        run->pictureBounds[f] = b;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(run->m);
+      if (run->subject) run->subjectFrames[f] = std::move(sub);
+      if (run->occlusion) run->occlusionFrames[f] = std::move(occ);
+    }
+    run->answered = nowSeconds();
+    // The picture passes through. The token is cleared afterwards, so the viewer doesn't keep these frames.
+    const OfxRectI& win = args.renderWindow;
+    const int oc = componentsOf(out), sc = src ? componentsOf(*src) : 0;
+    const OfxRectI sb = src ? src->getBounds() : OfxRectI{0, 0, 0, 0};
+    for (int y = win.y1; y < win.y2; ++y) {
+      auto* q = static_cast<float*>(out.getPixelAddress(win.x1, y));
+      if (!q) continue;
+      for (int x = win.x1; x < win.x2; ++x, q += oc) {
+        const float* p = src && x >= sb.x1 && x < sb.x2 && y >= sb.y1 && y < sb.y2 ? static_cast<const float*>(src->getPixelAddress(x, y)) : nullptr;
+        for (int k = 0; k < oc; ++k) q[k] = !p ? 0.0f : oc == 1 ? (sc == 4 ? p[3] : 1.0f) : k < sc ? p[k] : (k == 3 ? 1.0f : 0.0f);
+      }
+    }
+    return true;
+  }
+
+  // cvt1.71: a frame of the picture read in the render, on the canvas as placeOnCanvas puts it.
+  bool pictureOnCanvas(int frame, const Canvas& c, std::vector<float>& buf) {
+    buf.assign(size_t(c.w) * c.h * 4, 0.0f);
+    if (!using_ || !using_->pictureBounds.count(frame)) return false;
+    std::ifstream in(using_->dir + "/" + std::to_string(frame) + ".raw", std::ios::binary);
+    int32_t area[4] = {};
+    in.read(reinterpret_cast<char*>(area), sizeof area);
+    const int w = area[2] - area[0], h = area[3] - area[1];
+    if (!in || w < 0 || h < 0) return false;
+    std::vector<uint16_t> half(size_t(w) * h * 4);
+    in.read(reinterpret_cast<char*>(half.data()), std::streamsize(half.size() * 2));
+    if (!in) return false;
+    const int x0 = std::max(area[0], c.x), x1 = std::min(area[2], c.x + c.w);
+    if (x0 >= x1) return true;
+    for (int y = std::max(area[1], c.y); y < std::min(area[3], c.y + c.h); ++y)
+      halfToFloat(half.data() + (size_t(y - area[1]) * w + (x0 - area[0])) * 4,
+                  buf.data() + (size_t(c.y + c.h - 1 - y) * c.w + (x0 - c.x)) * 4, size_t(x1 - x0) * 4);
+    return true;
+  }
+
+  // cvt1.70: runs worker/capture_masks.py, which has Fusion render this node over the range. Returns at once.
+  // cvt1.71: the render keeps the picture too, and Process goes on from there on this thread: one press.
+  void startCapture(int first, int last, bool subject, bool occlusion, double time) {
+    if (closing_) return;
+    if (capturing_.exchange(true)) return setIfChanged(status_, "Still reading the frames: wait until Status changes.");
+    if (capturer_.joinable()) capturer_.join();
+    captureStop_ = false;
+    std::string node;
+    nodeIdParam_->getValue(node);
+    const UserConfig cfg = loadUserConfig();
+    const std::string python = cfg.count("ltx_python") ? cfg.at("ltx_python") : "";
+    if (python.empty()) {
+      capturing_ = false;
+      return error("The LTX runtime is not installed (see Setup).");
+    }
+    const std::string range = std::to_string(first) + "-" + std::to_string(last);
+    setIfChanged(status_, "Reading frames " + range + " and their masks. Fusion renders them now, so don't play or scrub "
+                          "until this changes.");
+    LOGI("masks: reading frames %s (Subject Mask %d, Occlusion Mask %d)", range.c_str(), int(subject), int(occlusion));
+    capturer_ = std::thread([this, first, last, subject, occlusion, node, python, time] {
+      LogScope scope(node);
+      tOffAction = true;
+      std::string text;
+      auto run = runCapture(first, last, subject, occlusion, node, python, text);
+      if (run && !closing_ && !captureStop_) {
+        try {
+          process(time, run);  // starts the job, or says in Status why not
+        } catch (const std::exception& e) {
+          LOGE("process after the render FAILED: %s", e.what());
+          setIfChanged(status_, std::string("Process failed (") + e.what() + "): see the log.");
+        }
+      } else if (!closing_) {
+        setIfChanged(status_, run ? "Stopped." : text);
+      }
+      LOGI("masks: %s", run ? "done" : text.c_str());
+      if (run) removeCaptureFiles(*run);
+      capturing_ = false;
+    });
+  }
+
+  static void removeCaptureFiles(CaptureRun& run) {
+    for (int f = run.first; f <= run.last; ++f)
+      for (const char* end : {".raw", ".raw.part"}) unlink((run.dir + "/" + std::to_string(f) + end).c_str());
+    rmdir(run.dir.c_str());
+  }
+
+  // On its own thread, like runSave: nothing on the node changes while Fusion renders.
+  std::shared_ptr<CaptureRun> runCapture(int first, int last, bool subject, bool occlusion, const std::string& node,
+                                         const std::string& python, std::string& text) {
+    const std::string token = "m" + randomId() + "-" + std::to_string(gJobSeq++);
+    auto run = std::make_shared<CaptureRun>();
+    run->first = first, run->last = last, run->subject = subject, run->occlusion = occlusion;
+    run->answered = nowSeconds();
+    run->dir = stagingDir() + "/ltxag_read_" + token;
+    if (mkdir(run->dir.c_str(), 0700) != 0) return text = "Frames not read: could not make " + run->dir + ".", nullptr;
+    {
+      std::lock_guard<std::mutex> lock(gSaveMutex);
+      gCaptures[token] = run;
+    }
+    ++gCapturing;
+    const char* test = std::getenv("LTXAG_TEST_CAPTURE");  // the system test's host renders by itself
+    std::vector<std::string> command = {python, "-I", "-B", resourcesDir() + "/worker/capture_masks.py"};
+    if (test) command = {"/bin/sh", test};
+    const std::string host = hostIsResolve() ? "resolve" : "fusion";
+    auto argv = command;
+    for (const std::string& a : {host, node, token, std::to_string(first), std::to_string(last)}) argv.push_back(a);
+    WorkerProcess proc;
+    std::string said, err;
+    const bool started = proc.start(argv, cleanEnvironment(), err);
+    bool running = started;
+    std::vector<std::string> lines;
+    while (running && err.empty()) {
+      lines.clear();
+      running = proc.readLines(200, lines);
+      for (const std::string& l : lines)
+        if (l.rfind("LTXAG ", 0) == 0) said = l.substr(6);
+      if (run->complete()) run->answered = nowSeconds();
+      if (captureStop_) err = "Stopped.";
+      else if (nowSeconds() - run->answered > kSaveQuietSeconds) err = "Fusion drew nothing for 5 minutes.";
+    }
+    run->stop = true;
+    if (started) {
+      if (running) {
+        proc.kill();
+        for (const std::string& a : {host, node, std::string("--abort")}) command.push_back(a);
+        std::string ignored;
+        launchDetached(command, cleanEnvironment(), ignored);
+      }
+      proc.wait();
+    }
+    {
+      std::lock_guard<std::mutex> lock(gSaveMutex);
+      gCaptures.erase(token);
+    }
+    --gCapturing;
+    size_t got = 0;
+    std::string problem;
+    {
+      std::lock_guard<std::mutex> lock(run->m);
+      got = run->pictureBounds.size();
+      problem = run->problem;
+    }
+    LOGI("masks: frames %d-%d, %zu read; %s %s %s", first, last, got, said.c_str(), err.c_str(), problem.c_str());
+    if (err.empty() && problem.empty() && run->complete()) return run;
+    removeCaptureFiles(*run);
+    if (!err.empty()) return text = "Frames not read: " + err, nullptr;
+    if (!problem.empty()) return text = "Frames not read: " + problem + ".", nullptr;
+    if (said.rfind("PROBLEM ", 0) == 0) return text = "Frames not read: " + said.substr(8) + ".", nullptr;
+    text = "Frames not read: " + std::to_string(got) + " of " + std::to_string(last - first + 1) + " came. See the log.";
+    return nullptr;
+  }
+
   // cvt1.26: Alpha Black Clip / Alpha White Clip on a real matte (not on markers or the
   // not-processed white matte). Render-time only, so it changes without reprocessing.
   void applyAlphaClip(std::vector<float>& matte) {
@@ -1238,7 +1767,32 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
   // Multiply Result by ROI (decision 63): the cached matte times this frame's source alpha.
   // Render-time only, so it can be toggled without reprocessing.
-  void applyRoiLimit(const OFX::Image& src, const Canvas& cv, std::vector<float>& matte) {
+  // cvt1.69: the Subject Mask, when connected, is the subject's alpha everywhere the Source alpha was used:
+  // the crop, the guide, Black Out and Multiply by Input Alpha. Same mask either way, same matte.
+  bool subjectOn() const { return subject_ && subject_->isConnected(); }
+  void useSubject(double time, const Canvas& cv, std::vector<float>& buf) {
+    if (!subjectOn()) return;
+    if (using_) {  // cvt1.70: in Process, the masks read in a render
+      std::vector<float> a;
+      const auto it = using_->subjectFrames.find(int(std::lround(time)));
+      if (it != using_->subjectFrames.end()) maskFrameOnCanvas(it->second, cv, a);
+      else a.assign(size_t(cv.w) * cv.h, 0.0f);
+      for (size_t i = 0; i < a.size() && i * 4 + 3 < buf.size(); ++i) buf[i * 4 + 3] = a[i];
+      return;
+    }
+    std::unique_ptr<OFX::Image> m;
+    try {
+      m.reset(subject_->fetchImage(time));
+    } catch (const std::exception& e) {
+      LOGW("Subject Mask fetchImage(%g) threw: %s", time, e.what());
+    }
+    std::vector<float> a;
+    if (m) maskOnCanvas(*m, cv, a);
+    else a.assign(size_t(cv.w) * cv.h, 0.0f);  // no mask on this frame: nothing is the subject
+    for (size_t i = 0; i < a.size() && i * 4 + 3 < buf.size(); ++i) buf[i * 4 + 3] = a[i];
+  }
+
+  void applyRoiLimit(double time, const OFX::Image& src, const Canvas& cv, std::vector<float>& matte) {
     bool limit = false;
     roiLimit_->getValue(limit);
     if (!limit) return;
@@ -1246,6 +1800,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     if (!st.valid || !st.active) return;
     std::vector<float> buf;  // the source on the canvas: alpha 0 outside the image (cvt1.07)
     placeOnCanvas(src, cv, buf);
+    useSubject(time, cv, buf);  // cvt1.69
     for (size_t i = 0; i < matte.size(); ++i) matte[i] *= std::min(1.0f, std::max(0.0f, buf[i * 4 + 3]));
   }
 
@@ -1352,6 +1907,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - stagingT0_).count();
       LOGI("process: %s %d/%d frames, %.0f ms/frame", what, f, n, 1000.0 * sec / f);
     }
+    if (tOffAction) return !captureStop_ && !closing_;  // cvt1.71: after a render, no host progress bar
     try {
       return progressUpdate(std::min(1.0, std::max(0.0, fraction)));
     } catch (const std::exception&) {
@@ -1373,9 +1929,16 @@ class AlphaGenEffect : public OFX::ImageEffect {
     // scan (a second pass over the clip) runs only if one of 5 frames spread over the clip has a
     // varying alpha. A Fusion MediaIn's alpha is always opaque, so that is the usual answer.
     // Assumption: an alpha that is opaque in all 5 is opaque throughout (else no ROI is used).
-    bool varies = false;
+    bool varies = subjectOn();  // cvt1.69: a Subject Mask is always scanned
+    if (varies) LOGI("process: Subject Mask connected: it is used in place of the Source alpha");
     for (int i = 0; i < 5 && !varies; ++i) {
       const int f = n <= 1 ? 0 : int(std::lround(double(i) * (n - 1) / 4.0));
+      if (using_) {  // cvt1.71: the picture read in the render
+        std::vector<float> pic;
+        if (!pictureOnCanvas(first + f, cv, pic)) return err = "Frame " + std::to_string(first + f) + " was not read.", false;
+        for (size_t k = 3; k < pic.size() && !varies; k += 4) varies = pic[k] < 0.99f;
+        continue;
+      }
       std::unique_ptr<OFX::Image> img;
       try {
         img.reset(src_->fetchImage(double(first + f)));
@@ -1396,39 +1959,62 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
     LOGI("process: source alpha varies: scanning all %d frames for the ROI", n);
     RoiScan scan;
+    int alphaFrames = 0, runs = 0;
+    std::string shape, shapes;
     std::vector<float> buf;
     for (int f = 0; f < n; ++f) {
       if (!stagingProgress(0.5 * f / n, f, n, "ROI scan")) {
         err = "Cancelled.";
         return false;
       }
-      std::unique_ptr<OFX::Image> img;
-      try {
-        img.reset(src_->fetchImage(double(first + f)));
-      } catch (const std::exception& e) {
-        LOGE("process: fetchImage(%d) threw: %s", first + f, e.what());
+      if (using_) {  // cvt1.71: the picture read in the render
+        if (!pictureOnCanvas(first + f, cv, buf)) return err = "Frame " + std::to_string(first + f) + " was not read.", false;
+      } else {
+        std::unique_ptr<OFX::Image> img;
+        try {
+          img.reset(src_->fetchImage(double(first + f)));
+        } catch (const std::exception& e) {
+          LOGE("process: fetchImage(%d) threw: %s", first + f, e.what());
+        }
+        if (!img) {
+          err = hostShort() + " did not provide source frame " + std::to_string(first + f) + ".";
+          return false;
+        }
+        if (img->getPixelDepth() != OFX::eBitDepthFloat) {
+          err = "Only 32-bit float images are supported.";
+          return false;
+        }
+        placeOnCanvas(*img, cv, buf);  // cvt1.07: frames may differ in size (Crop, Magic Mask)
       }
-      if (!img) {
-        err = hostShort() + " did not provide source frame " + std::to_string(first + f) + ".";
-        return false;
+      useSubject(double(first + f), cv, buf);  // cvt1.69
+      RoiScan one;  // cvt1.66: frame by frame, to see a mask that is missing from some
+      for (int row = 0; row < H; ++row) one.addRow(buf.data() + size_t(row) * W * 4, 4, W, row);
+      scan.alphaVaries = scan.alphaVaries || one.alphaVaries;
+      if (one.alpha.any()) {
+        scan.alpha.include(one.alpha.x0, one.alpha.y0);
+        scan.alpha.include(one.alpha.x1, one.alpha.y1);
+        ++alphaFrames;
       }
-      if (img->getPixelDepth() != OFX::eBitDepthFloat) {
-        err = "Only 32-bit float images are supported.";
-        return false;
-      }
-      placeOnCanvas(*img, cv, buf);  // cvt1.07: frames may differ in size (Crop, Magic Mask)
-      for (int row = 0; row < H; ++row) scan.addRow(buf.data() + size_t(row) * W * 4, 4, W, row);
+      char t[80];
+      if (one.alpha.any()) std::snprintf(t, sizeof t, "%d,%d to %d,%d", one.alpha.x0, one.alpha.y0, one.alpha.x1, one.alpha.y1);
+      else std::snprintf(t, sizeof t, "blank");
+      if (shape != t && ++runs <= 24) shapes += " " + std::to_string(first + f) + ": " + t + ";";
+      shape = t;
     }
+    // LTX Inpaint Video got a keyframed mask blank and wrong on many frames (2026-12-11), reading from a background
+    // thread. This reads on the UI thread, where that was never seen; the log shows it if it happens.
+    LOGI("process: input alpha on %d of %d frames, %d shape(s):%s", alphaFrames, n, runs, shapes.c_str());
     if (!scan.alphaVaries) {
       LOGI("process: source alpha is opaque in all %d frames: no ROI, whole frame", n);
       return true;
     }
     if (!scan.alpha.any()) {
-      err = std::string("The source alpha is empty (nothing above ") +
+      err = std::string(subjectOn() ? "The Subject Mask is empty (nothing above " : "The source alpha is empty (nothing above ") +
             std::to_string(kRoiThreshold).substr(0, 4) + " in any frame), so there is no ROI.";
       return false;
     }
     out.active = true;
+    out.blank = n - alphaFrames;
     out.box = expandRoi(scan.alpha, margin, W, H);
     int cs = 0;  // cvt1.65: Crop Scale, stepped down so the scaled crop stays about HD at most
     cropScale_->getValue(cs);
@@ -1453,6 +2039,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
 
   void handleParam(const std::string& name, double time) {
     if (name == kPProcess) {
+      if (saving_) return error("Still saving the last output: wait, or press Stop Saving.");  // cvt1.66
+      if (capturing_) return setIfChanged(status_, "Still reading the frames: wait until Status changes.");  // cvt1.70
       if (jobActive()) {  // cvt1.33: a double click ran the job twice
         LOGI("process: ignored, this node already has a job starting or running");
         return;
@@ -1463,6 +2051,18 @@ class AlphaGenEffect : public OFX::ImageEffect {
       // render again, picking up mattes a job finished since (if the watcher's nudge was missed).
       bumpRefreshTick();
       LOGI("refresh: viewer refresh requested");
+    } else if (name == kPFirstHere) {  // cvt1.66
+      firstFrame_->setValue(int(std::lround(time)));
+    } else if (name == kPLastHere) {
+      lastFrame_->setValue(int(std::lround(time)));
+    } else if (name == kPSave) {
+      saveOutputPressed();
+    } else if (name == kPStopSave) {
+      if (capturing_) captureStop_ = true;  // cvt1.70: also ends reading the masks
+      if (saving_) saveStop_ = true;
+      else if (!capturing_) setIfChanged(status_, "Nothing is being saved.");
+    } else if (name == kPChooseSave) {
+      chooseFolder(saveFolder_, "Choose the folder for saved output", "");
     } else if (name == kPWebsite) {
       openPage(kWebsiteUrl);
     } else if (name == kPModelPage) {
@@ -1560,6 +2160,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     const bool closed = gateClosed();
     for (const char* p : {kPColourMode, kPOutput, kPPostMultiply, kPErode, kPEdgeBlend, kPEdgeBlur, kPBlackClip, kPWhiteClip, kPRefresh, kPProcess, kPShowMarker, kPPurgeNode, kPPrecision, kPUnload,
                           kPHeadroom, kPSaveDefault, kPChunkSize, kPWeights, kPCropScale, kPMerge, kPSkipMemCheck, kPFirstFrame, kPLastFrame,
+                          kPFirstHere, kPLastHere, kPSaveAfter, kPSaveWhat, kPSave, kPStopSave, kPSaveFolder, kPChooseSave,
                           kPRoiMargin, kPRoiMask, kPRoiGuide, kPRoiGuideGrow, kPRoiLimit}) {
       try {
         getParam(p)->setEnabled(!closed);
@@ -1598,7 +2199,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
   // Avoids needless host notifications (each setValue is reported back as a change).
-  void setIfChanged(OFX::StringParam* p, const std::string& v) {
+  void setIfChanged(OFX::StringParam* p, const std::string& text) {
+    // cvt1.66: Status is a tall box in Resolve and Fusion, which don't wrap the text in one.
+    const std::string v = p == status_ && hostIsBlackmagic() ? wrapText(text, kStatusColumns) : text;
     try {
       std::string cur;
       p->getValue(cur);
@@ -1671,7 +2274,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
         roiGuideGrow_->getValue(gg);
         if (gg != kGuideGrowDefault) sig += "|gg=" + std::to_string(gg);
       }
-    } else if (img && alphaVaries(*img)) {
+    } else if ((img && alphaVaries(*img)) || subjectOn()) {  // cvt1.69
       sig += "|roi=unprocessed";
     }
     return sig;
@@ -1760,6 +2363,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
       setIfChanged(status_, msg);
     } catch (const std::exception&) {
     }
+    if (tOffAction) return;  // cvt1.71: not in an action: Status only
     try {
       sendMessage(OFX::Message::eMessageError, "", msg);
     } catch (const std::exception& e) {
@@ -1951,7 +2555,8 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
   // Fetches every frame of the clip during this action and hands them to a detached job.
-  void process(double time) {
+  // cvt1.71: `captured` = going on after the render that read the masks and the picture (on that thread).
+  void process(double time, std::shared_ptr<CaptureRun> captured = nullptr) {
     if (gateClosed()) return error("Complete the Licence and Models setup first.");
     const UserConfig cfg = loadUserConfig();
     std::string modelDir;
@@ -1966,25 +2571,31 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("No models found in the Model Folder: " + modelDir);
     }
     int first = 0, last = -1;
-    if (!compRange(first, last)) return error("The clip and the comp's frame range do not overlap.");
-    // cvt1.35: Resolve doesn't pass on the render range (the yellow bars), which Fusion Studio
-    // does, so there the node has its own range. Only here, not in compRange: Purge Cache still
-    // takes the whole comp. A comp moved to Fusion Studio ignores any values left in it.
-    if (hostIsResolve()) {
-      int wantFirst = 0, wantLast = 0;
-      firstFrame_->getValue(wantFirst);
-      lastFrame_->getValue(wantLast);
-      const int clipFirst = first, clipLast = last;
-      if (!limitRange(first, last, wantFirst, wantLast))
-        return error("First Frame and Last Frame don't fit this clip's frames (" + std::to_string(clipFirst) + "-" +
-                     std::to_string(clipLast) + ").");
-      if (wantFirst > 0 || wantLast > 0)
-        LOGI("process: First/Last Frame %d/%d: frames %d-%d of %d-%d", wantFirst, wantLast, first, last, clipFirst, clipLast);
-    }
+    // cvt1.35: Resolve doesn't pass on the render range (the yellow bars), which Fusion Studio does, so the node has
+    // its own range; cvt1.66: in Fusion Studio too, inside the comp's. Purge Cache still takes the whole comp.
+    std::string rangeErr;
+    if (!wantedRange(first, last, rangeErr)) return error(rangeErr);
     const int n = last - first + 1;
+    // cvt1.70: a connected Subject or Occlusion Mask is read in a render of the node first: from a button press
+    // Fusion gives a mask input only at the frame on screen. cvt1.71: the picture too, and Process goes on from there.
+    struct Using {
+      const CaptureRun*& p;
+      ~Using() { p = nullptr; }
+    } usingGuard{using_};
+    const bool wantSubject = subjectOn(), wantOcclusion = exclude_ && exclude_->isConnected();
+    if (captured) {  // cvt1.71: one press: the render read the masks and the picture
+      if (captured->first != first || captured->last != last || (wantSubject && !captured->subject) ||
+          (wantOcclusion && !captured->occlusion))
+        return error("Render Start, Render End or the mask inputs changed while the frames were read: press Process again.");
+      using_ = captured.get();
+      LOGI("process: going on with the masks and picture read in a render (Subject Mask %d, Occlusion Mask %d)",
+           int(wantSubject), int(wantOcclusion));
+    } else if (wantSubject || wantOcclusion) {
+      return startCapture(first, last, wantSubject, wantOcclusion, time);
+    }
     // Fail fast: the last frame first, so a range the host can't deliver errors now, not after
     // reading everything before it.
-    {
+    if (!using_) {
       std::unique_ptr<OFX::Image> probe;
       try {
         probe.reset(src_->fetchImage(double(last)));
@@ -2002,7 +2613,13 @@ class AlphaGenEffect : public OFX::ImageEffect {
       double x1 = 1e30, y1 = 1e30, x2 = -1e30, y2 = -1e30;
       int minW = 1 << 30, maxW = 0, minH = 1 << 30, maxH = 0;
       for (int f = 0; f < n; ++f) {
-        const OfxRectD rod = src_->getRegionOfDefinition(double(first + f));
+        OfxRectD rod{};
+        if (using_) {  // cvt1.71: each frame's area as it was read
+          const OfxRectI b = using_->pictureBounds.at(first + f);
+          rod = {double(b.x1), double(b.y1), double(b.x2), double(b.y2)};
+        } else {
+          rod = src_->getRegionOfDefinition(double(first + f));
+        }
         if (!(rod.x2 > rod.x1 && rod.y2 > rod.y1)) continue;  // an empty frame
         x1 = std::min(x1, rod.x1), y1 = std::min(y1, rod.y1), x2 = std::max(x2, rod.x2), y2 = std::max(y2, rod.y2);
         const int rw = int(std::lround(rod.x2 - rod.x1)), rh = int(std::lround(rod.y2 - rod.y1));
@@ -2015,18 +2632,20 @@ class AlphaGenEffect : public OFX::ImageEffect {
            canvas.y, canvas.w, canvas.h);
     }
     const int fullW = canvas.w, fullH = canvas.h;
-    LOGI("process: reading clip [%d,%d] (%d frames, %dx%d) on the host's UI thread", first, first + n - 1, n,
-         fullW, fullH);
+    LOGI("process: reading clip [%d,%d] (%d frames, %dx%d) %s", first, first + n - 1, n, fullW, fullH,
+         using_ ? "from the frames read in a render" : "on the host's UI thread");
     // CVT Resolve port: the host's progress bar for the whole read (ended on every return).
+    // cvt1.71: not after a render (no button press then): Status says what happens.
     struct ProgressScope {
       OFX::ImageEffect& fx;
-      explicit ProgressScope(OFX::ImageEffect& e, const std::string& msg) : fx(e) {
-        try { fx.progressStart(msg, "ltxag_staging"); } catch (const std::exception&) {}
+      bool on;
+      explicit ProgressScope(OFX::ImageEffect& e, const std::string& msg, bool on) : fx(e), on(on) {
+        if (on) try { fx.progressStart(msg, "ltxag_staging"); } catch (const std::exception&) {}
       }
       ~ProgressScope() {
-        try { fx.progressEnd(); } catch (const std::exception&) {}
+        if (on) try { fx.progressEnd(); } catch (const std::exception&) {}
       }
-    } progress(*this, "LTX Alpha Gen: reading " + std::to_string(n) + " frames");
+    } progress(*this, "LTX Alpha Gen: reading " + std::to_string(n) + " frames", !using_);
 
     // Decision 63: the crop. Without an alpha matte the box is the whole frame.
     RoiState roi;
@@ -2124,25 +2743,27 @@ class AlphaGenEffect : public OFX::ImageEffect {
         return error("Cancelled.");
       }
       std::unique_ptr<OFX::Image> img;
-      try {
-        img.reset(src_->fetchImage(double(first + f)));
-      } catch (const std::exception& e) {
-        LOGE("process: fetchImage(%d) threw: %s", first + f, e.what());
-      }
-      if (!img) {
-        writer.close();
-        unlink(input.c_str());
-        return error(hostShort() + " did not provide source frame " + std::to_string(first + f) + ".");
-      }
-      if (img->getPixelDepth() != OFX::eBitDepthFloat) {
-        writer.close();
-        unlink(input.c_str());
-        return error("Only 32-bit float images are supported.");
+      if (!using_) {  // cvt1.71: else the picture read in the render
+        try {
+          img.reset(src_->fetchImage(double(first + f)));
+        } catch (const std::exception& e) {
+          LOGE("process: fetchImage(%d) threw: %s", first + f, e.what());
+        }
+        if (!img) {
+          writer.close();
+          unlink(input.c_str());
+          return error(hostShort() + " did not provide source frame " + std::to_string(first + f) + ".");
+        }
+        if (img->getPixelDepth() != OFX::eBitDepthFloat) {
+          writer.close();
+          unlink(input.c_str());
+          return error("Only 32-bit float images are supported.");
+        }
       }
       if (f == 0) {
         w = fullW, h = fullH;  // cvt1.07: the canvas, whatever this frame's own size
-        LOGI("process: source %s depth %d on a %dx%d canvas", img->getPixelComponentsProperty().c_str(),
-             int(img->getPixelDepth()), w, h);
+        LOGI("process: source %s depth %d on a %dx%d canvas", img ? img->getPixelComponentsProperty().c_str() : "read in a render",
+             img ? int(img->getPixelDepth()) : 0, w, h);
         if (!writer.open(input, mw, mh, n, err, guided ? 4u : 3u)) {
           unlink(input.c_str());
           return error(err);
@@ -2152,7 +2773,18 @@ class AlphaGenEffect : public OFX::ImageEffect {
         nat.resize(size_t(cw) * ch * chans);
         frame.resize(size_t(mw) * mh * chans);
       }
-      placeOnCanvas(*img, canvas, onCanvas);  // cvt1.07: frames may differ in size (Crop, Magic Mask)
+      if (!img) {  // cvt1.71
+        if (!pictureOnCanvas(first + f, canvas, onCanvas)) {
+          writer.close();
+          unlink(input.c_str());
+          return error("Frame " + std::to_string(first + f) + " was not read.");
+        }
+      } else {
+        placeOnCanvas(*img, canvas, onCanvas);  // cvt1.07: frames may differ in size (Crop, Magic Mask)
+      }
+      // cvt1.69: the thumbnail is of the picture as it arrives (render looks it up so), then the Subject Mask.
+      thumbnailOf(onCanvas.data(), w, h, thumb);  // cvt1.18: found by node, frame and thumbnail
+      useSubject(double(first + f), canvas, onCanvas);
       const int sc = 4;
       // Black Out Outside ROI: the source times its own alpha matte, in the source's colour space
       // (black stays near black after the colour conversion).
@@ -2163,15 +2795,22 @@ class AlphaGenEffect : public OFX::ImageEffect {
         const float gs = float(h) / 1080.0f;
         guideMask(alphaFull.data(), w, h, float(guideGrow) * gs, kGuideFeather * gs, guide);
         if (roi.exclude) {  // cvt1.64: the Occlusion Mask is taken out of the guide
-          std::unique_ptr<OFX::Image> ex;
-          try {
-            ex.reset(exclude_->fetchImage(double(first + f)));
-          } catch (const std::exception& e) {
-            LOGW("process: Occlusion fetchImage(%d) threw: %s", first + f, e.what());
-          }
-          if (ex) {
-            maskOnCanvas(*ex, canvas, exFull);
+          // cvt1.70: the Occlusion Mask as read in a render (Fusion gives a mask input only at the frame on screen)
+          const auto it = using_ ? using_->occlusionFrames.find(first + f) : std::map<int, MaskFrame>::const_iterator();
+          if (using_ && it != using_->occlusionFrames.end()) {
+            maskFrameOnCanvas(it->second, canvas, exFull);
             for (size_t i = 0; i < guide.size(); ++i) guide[i] *= 1.0f - exFull[i];
+          } else if (!using_) {
+            std::unique_ptr<OFX::Image> ex;
+            try {
+              ex.reset(exclude_->fetchImage(double(first + f)));
+            } catch (const std::exception& e) {
+              LOGW("process: Occlusion fetchImage(%d) threw: %s", first + f, e.what());
+            }
+            if (ex) {
+              maskOnCanvas(*ex, canvas, exFull);
+              for (size_t i = 0; i < guide.size(); ++i) guide[i] *= 1.0f - exFull[i];
+            }
           }
         }
       }
@@ -2206,7 +2845,6 @@ class AlphaGenEffect : public OFX::ImageEffect {
         floatToHalf(nat.data(), frame.data(), nat.size());
       }
       if (analyzer) motion[f] = analyzer->endFrame();
-      thumbnailOf(onCanvas.data(), w, h, thumb);  // cvt1.18: found by node, frame and thumbnail
       keys[f] = takeSlot(root, first + f, canvasSignature(sig, canvas), thumb);
       if (!writer.writeFrame(frame.data(), err)) {
         writer.close();
@@ -2302,7 +2940,9 @@ class AlphaGenEffect : public OFX::ImageEffect {
     setIfChanged(seams_, seamsText(chunks, first));  // cvt1.20: where to look for seams
     setIfChanged(canvasState_, formatCanvas(canvas));  // and places the matte on this (cvt1.07)
     setIfChanged(roiInfo_, useRoi ? "Crop " + std::to_string(roi.box.w) + "x" + std::to_string(roi.box.h) +
-                                        (kScale > 1 ? " at " + std::to_string(kScale) + "x" : std::string())
+                                        (kScale > 1 ? " at " + std::to_string(kScale) + "x" : std::string()) +
+                                        (roi.blank > 0 ? ", alpha on " + std::to_string(n - roi.blank) + " of " +
+                                                             std::to_string(n) + " frames" : std::string())
                                   : std::string("None (alpha opaque)"));
     markPending(root, keys, getpid());
     // job.py needs numpy: the system python3 has it on Rocky 9 but not on macOS, where the job
@@ -2330,11 +2970,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
     setIfChanged(status_, "Processing " + std::to_string(n) + " frames");
     LOGI("process: job launched (job python %s, worker %s)", jobPython.c_str(),
          useDummy() ? "dummy" : ltxPython.c_str());
-    startWatcher(jobId, root, keys);
+    startWatcher(jobId, root, keys, first);
   }
 
   // --- Decision 42 (a): follow the job and nudge Flame to re-render. EXPERIMENT. ---
-  void startWatcher(const std::string& jobId, const std::string& root, const std::vector<std::string>& keys) {
+  void startWatcher(const std::string& jobId, const std::string& root, const std::vector<std::string>& keys, int first) {
     stopWatcher();
     bool enabled = true;
     autoRefresh_->getValue(enabled);
@@ -2344,7 +2984,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
     }
     stopFlag_ = false;
     const std::string node = nodeId_;
-    watcher_ = std::thread([this, jobId, root, node, keys] { watch(jobId, root, node, keys); });
+    watcher_ = std::thread([this, jobId, root, node, keys, first] { watch(jobId, root, node, keys, first); });
   }
 
   void stopWatcher() {
@@ -2385,7 +3025,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   }
 
   void watch(const std::string& jobId, const std::string& root, const std::string& node,
-             const std::vector<std::string>& keys) {
+             const std::vector<std::string>& keys, int first) {
     LogScope scope(node, jobId);
     LOGI("watcher started (this thread is not an OFX action thread)");
     std::string lastSeen;
@@ -2428,6 +3068,11 @@ class AlphaGenEffect : public OFX::ImageEffect {
       } catch (const std::exception& e) {
         LOGE("watcher: param change FAILED: %s [%s]", e.what(), typeid(e).name());
         return;
+      }
+      if (state == "done" && !stopFlag_) {  // cvt1.66: Save After Process
+        bool save = false;
+        saveAfter_->getValue(save);
+        if (save && !onEditOrColorPage()) startSaving(first, first + int(keys.size()) - 1, text + ". ");
       }
       if (state != "running") break;
     }
@@ -2617,6 +3262,7 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::IntParam* roiGuideGrow_;  // cvt1.64
   OFX::ChoiceParam* cropScale_ = nullptr;  // cvt1.65
   OFX::Clip* exclude_ = nullptr;  // cvt1.64
+  OFX::Clip* subject_ = nullptr;  // cvt1.69
   OFX::BooleanParam* roiLimit_;
   OFX::StringParam* roiState_;
   OFX::StringParam* roiInfo_;
@@ -2650,6 +3296,15 @@ class AlphaGenEffect : public OFX::ImageEffect {
   OFX::BooleanParam* initialized_;
   OFX::StringParam* nodeIdParam_;
   OFX::IntParam* refreshTick_;
+  OFX::StringParam* saveToken_;   // cvt1.66
+  OFX::BooleanParam* saveAfter_;  // cvt1.66
+  OFX::StringParam* saveFolder_;  // cvt1.66
+  OFX::ChoiceParam* saveWhat_;    // cvt1.67
+  std::thread saver_;             // cvt1.66
+  std::thread capturer_;          // cvt1.70: reads the masks for Process
+  std::atomic<bool> capturing_{false}, captureStop_{false};
+  const CaptureRun* using_ = nullptr;     // during process(): its masks, in place of fetching
+  std::atomic<bool> saving_{false}, saveStop_{false}, closing_{false};
   OFX::ChoiceParam* output_;
   OFX::StringParam* canvasState_;
   bool setupHidden_ = false;  // cvt1.09: download controls currently hidden
@@ -2780,6 +3435,17 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     src->addSupportedComponent(OFX::ePixelComponentRGB);
     src->setTemporalClipAccess(true);
     src->setSupportsTiles(false);
+    // cvt1.69: Subject Mask, the second input (green in Fusion): white = the subject. Optional; used in place
+    // of the Source alpha. Defined before the Occlusion Mask, which so becomes the third input (pink).
+    OFX::ClipDescriptor* sub = desc.defineClip(kSubjectClip);
+    sub->setLabels("Subject Mask", "Subject", "Subject Mask (white = subject)");
+    sub->addSupportedComponent(OFX::ePixelComponentAlpha);
+    sub->addSupportedComponent(OFX::ePixelComponentRGBA);
+    sub->addSupportedComponent(OFX::ePixelComponentRGB);
+    sub->setTemporalClipAccess(true);
+    sub->setSupportsTiles(false);
+    sub->setOptional(true);
+    sub->setIsMask(true);
     // cvt1.64: Occlusion Mask, an optional mask input (a Magic Mask of someone in front of the subject):
     // taken out of the guide and cut from the matte. A mask clip in the Filter context, as
     // openfx-misc's Mask inputs; Resolve's Color page has no extra inputs.
@@ -2849,7 +3515,9 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
                   "Generate mattes for the whole clip in the background. Progress and Cancel "
                   "appear in a separate window."),
           gMain);
-    place(*label(kPStatus, "Status", "Not processed"), gMain);
+    auto* statusBox = label(kPStatus, "Status", "Not processed");
+    if (hostIsBlackmagic()) statusBox->setStringType(OFX::eStringTypeMultiLine);  // cvt1.66: its messages are long
+    place(*statusBox, gMain);
     auto* colour = labelled(desc.defineChoiceParam(kPColourMode), "Input Colour",
                             "Auto: Flame converts the source to ACEScg using the clip's colour "
                             "tag, then the model sees it through the ACES 2.0 SDR 100 nits (Rec.709) "
@@ -2967,6 +3635,68 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     still(marker);
     place(*marker, gMain);
 
+    // --- Render Range and Saved Output (cvt1.66) ---
+    // Only part of a long shot, and that part read back at the same frames. The two numbers keep their cvt1.35 ids.
+    auto* gRange = group("grpRange", "Render Range and Saved Output", main);
+    auto* firstF = labelled(desc.defineIntParam(kPFirstFrame), "Render Start (0 = start)",
+                            "The first frame Process makes a matte for, so a long shot doesn't have to be done whole. "
+                            "With Render Start and Render End both at 0, the whole clip is processed, and the comp does "
+                            "not have to start at frame 0. Frame numbers are those of the page you are on (the Fusion "
+                            "page usually starts at 1001, the Edit and Color pages at 0). Frames left out show MATTE "
+                            "MISSING. In Fusion Studio the comp's render range still counts. Needs Process.");
+    auto* firstHere = button(kPFirstHere, "Set Render Start", "Set Render Start to the frame on screen.");
+    auto* lastF = labelled(desc.defineIntParam(kPLastFrame), "Render End (0 = end)",
+                           "The last frame Process makes a matte for. 0 goes to the end of the clip. Needs Process.");
+    auto* lastHere = button(kPLastHere, "Set Render End", "Set Render End to the frame on screen.");
+    for (auto* p : {firstF, lastF}) {
+      p->setRange(0, 10000000);
+      p->setDisplayRange(0, 2000);
+      p->setDefault(0);
+      p->setEvaluateOnChange(false);
+      still(p);
+    }
+    place(*firstF, gRange);
+    place(*firstHere, gRange);
+    place(*lastF, gRange);
+    place(*lastHere, gRange);
+    auto* after = labelled(desc.defineBooleanParam(kPSaveAfter), "Save After Process",
+                           "When the mattes are done, save them by itself, as Save Output does. Fusion page and "
+                           "Fusion Studio only. On for new nodes; untick it while trying out settings, as each "
+                           "Process saves a new version and adds new tools.");
+    after->setDefault(false);
+    after->setEvaluateOnChange(false);
+    still(after);
+    place(*after, gRange);
+    auto* what = labelled(desc.defineChoiceParam(kPSaveWhat), "Save",
+                          "Matte Only: small files, and the picture stays live. The tools added below the node cut the "
+                          "node's own picture out with the saved matte. Picture + Matte: what the node puts out, in one "
+                          "Loader; needed for Pixel Spread, whose edge colors are in the picture.");
+    for (const char* o : {"Matte Only", "Picture + Matte"}) what->appendOption(o);
+    what->setDefault(0);
+    what->setEvaluateOnChange(false);
+    still(what);
+    place(*what, gRange);
+    place(*button(kPSave, "Save Output",
+                  "Save the matte, or the picture with it (Save), with the Alpha Clips and the rest as they are set "
+                  "now, over the render range as an EXR sequence, and add a Loader below the node that plays it at "
+                  "exactly those frames, with Matte Only also a ready cutout. "
+                  "The rest of the shot then renders without this node. Each save is a new version. Fusion renders the "
+                  "range once for it. Needs scripting: in Resolve, Preferences > System > General > External scripting "
+                  "on Local."),
+          gRange);
+    place(*button(kPStopSave, "Stop Saving", "End Save Output while it is running. Nothing is kept of it."), gRange);
+    auto* saveTo = labelled(desc.defineStringParam(kPSaveFolder), "Output Folder",
+                            "Where Save Output puts its files. Comp: is the comp's folder in Fusion Studio. ProjectMedia: "
+                            "is the project's media location in Resolve. A full path works too.");
+    saveTo->setStringType(OFX::eStringTypeSingleLine);
+    saveTo->setDefault(hostIsResolve() ? "ProjectMedia:/VFX/LTX Alpha Gen/" : "Comp:/LTX Alpha Gen/");
+    saveTo->setEvaluateOnChange(false);
+    still(saveTo);
+    place(*saveTo, gRange);
+    place(*button(kPChooseSave, "Choose Output Folder", "Pick a folder in Finder. This sets a full path, in place of Comp: or "
+                                                        "ProjectMedia:."),
+          gRange);
+
     // --- Performance (5 rows) ---
     // CVT port (cvt1.05): hidden. One GPU, one precision (bf16), and the defaults (unload after
     // each job, reserve 5% of free memory) are right for a single Mac; the params stay defined so
@@ -3007,25 +3737,6 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     // --- Chunking (4 rows; decisions 61, 62) ---
     // CVT port (cvt1.05): with Frame Hold, the advanced quality/speed settings, folded.
     auto* gChunk = group("grpChunk", "Speed and Quality", main, false);
-    // cvt1.35: Resolve only: there the yellow render range bars don't limit Process.
-    auto* firstF = labelled(desc.defineIntParam(kPFirstFrame), "First Frame (0 = start)",
-                            "Optional: process only part of the clip, to try a short section first. "
-                            "With First and Last Frame both at 0, the whole clip is processed, and the "
-                            "comp does not have to start at frame 0. Use the frame numbers of the page "
-                            "you are on (the Fusion page usually starts at 1001, the Edit and Color "
-                            "pages at 0). Frames left out show MATTE MISSING. Needs Process.");
-    auto* lastF = labelled(desc.defineIntParam(kPLastFrame), "Last Frame (0 = end)",
-                           "Optional: the last frame to process, in the frame numbers of the page you "
-                           "are on. 0 goes to the end of the clip. Needs Process.");
-    for (auto* p : {firstF, lastF}) {
-      p->setRange(0, 10000000);
-      p->setDisplayRange(0, 2000);
-      p->setDefault(0);
-      p->setEvaluateOnChange(false);
-      if (!hostIsResolve()) p->setIsSecret(true);
-      still(p);
-      place(*p, gChunk);
-    }
     auto* csize = labelled(desc.defineChoiceParam(kPChunkSize), "Chunk Size",
                            "Frames per model run. Auto: the longest that fits this Mac's memory and the "
                            "Mac's size limit: up to 145 frames for small pictures (a Guided ROI "
@@ -3124,8 +3835,8 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     auto* gRoi = group("grpRoi", "Guided ROI", main, false)  /* cvt1.33: was Input Alpha Hint */;
     place(*label(kPRoiInfo, "Model Crop", "Alpha = ROI"), gRoi);
     auto* rlimit = labelled(desc.defineBooleanParam(kPRoiLimit), "Multiply by Input Alpha",
-                            "Multiply the matte by the alpha coming into the node (a Magic Mask, roto "
-                            "or garbage matte), so only your subject is kept. Instant, no "
+                            "Multiply the matte by the input alpha (the green Subject Mask, or the "
+                            "alpha of the picture: a Magic Mask, roto or garbage matte), so only your subject is kept. Instant, no "
                             "reprocessing. Grow the input alpha a little (ErodeDilate) so LTX's own "
                             "edge decides the outline. No effect when the input alpha is solid.");
     rlimit->setDefault(true);  // cvt1.08: on for new nodes; nothing changes without an input alpha
@@ -3133,8 +3844,8 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     place(*rlimit, gRoi);
     // cvt1.63: the input alpha also steers the model (the IC-LoRA guide's attention mask).
     auto* rguide = labelled(desc.defineBooleanParam(kPRoiGuide), "Guide With Alpha",
-                            "Use the alpha coming into the node (a Magic Mask, roto or a rough "
-                            "shape) to tell the model which subject to matte. It is grown and "
+                            "Use the input alpha (the green Subject Mask, or the alpha of the "
+                            "picture: a Magic Mask, roto or a rough shape) to tell the model which subject to matte. It is grown and "
                             "softened first, so a rough mask is enough: the model still draws the "
                             "edges, hair included, and leaves out other people and objects. Off: "
                             "the alpha only sets the crop. No effect when the input alpha is "
@@ -3376,6 +4087,12 @@ class AlphaGenFactory : public OFX::PluginFactoryHelper<AlphaGenFactory> {
     nid->setDefault("");
     nid->setIsSecret(true);
     nid->setEvaluateOnChange(false);
+    auto* saveTok = desc.defineStringParam(kPSaveToken);  // cvt1.66
+    saveTok->setDefault("");
+    saveTok->setIsSecret(true);
+    saveTok->setIsPersistant(false);
+    saveTok->setAnimates(false);
+    saveTok->setEvaluateOnChange(true);
     auto* tick = desc.defineIntParam(kPRefreshTick);
     tick->setDefault(0);
     tick->setIsSecret(true);

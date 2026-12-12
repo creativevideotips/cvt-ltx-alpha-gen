@@ -135,7 +135,9 @@ class Instance {
   int width() const { return w_; }
   int height() const { return h_; }
   int frames() const { return frames_; }
-  Image* makeSourceImage(int frame);
+  Image* makeSourceImage(int frame, const std::string& clip = "");
+  // cvt1.69: connect an optional input (a mask) with its own frames; "" source = disconnect.
+  void connectClip(const std::string& clip, FrameSource src);
   Image* outputImage() { return output_.get(); }
   void onPluginSetValue(Param& p);  // from paramSetValue
   void queueBackgroundSet(Param& p, int iv, double dv, const std::string& sv);
@@ -149,6 +151,7 @@ class Instance {
   Effect effect_;
   int w_, h_, frames_;
   FrameSource src_;
+  std::map<std::string, FrameSource> extra_;  // cvt1.69: connected optional inputs
   std::unique_ptr<Image> output_;
   int depth_ = 0;
   std::mutex queueMutex_;

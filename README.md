@@ -11,9 +11,9 @@ port, not made or endorsed by Lightricks or Blackmagic Design.
 
 ## Download
 
-### [Download the installer: LTXAlphaGen-1.65.pkg](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.65/LTXAlphaGen-1.65.pkg)
+### [Download the installer: LTXAlphaGen-1.72.pkg](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.72/LTXAlphaGen-1.72.pkg)
 
-### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.65/LTX_Alpha_Gen_Guide.pdf)
+### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.72/LTX_Alpha_Gen_Guide.pdf)
 
 These links download the files straight away. You won't find the installer in the list of code files above: GitHub keeps it on the [Releases page](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/latest), under **Assets**. The installer is only the plugin, and you also need to [download the models](#setup-download-the-models).
 
@@ -148,8 +148,10 @@ LTX Alpha Gen, then take the matte to the original branch.
 ## Choosing the subject: Guided ROI
 
 There is no text prompt: the model picks the main subject of what it sees. To choose
-the subject, give the picture coming in an alpha, such as a Magic Mask, roto or even
-a rough shape. It does three things:
+the subject, connect a mask of it (a Magic Mask, roto or even a rough shape) to the green
+**Subject Mask** input. Or give the picture coming in an alpha that marks the subject:
+both work the same, and below both are called the input alpha. A connected Subject Mask
+is used in place of the picture's alpha. It does three things:
 
 - **Which subject the model mattes.** With **Guide With Alpha** (on for new nodes), the
   alpha steers the model to that subject: other people and objects drop out, and the
@@ -163,8 +165,21 @@ a rough shape. It does three things:
 - **What you keep.** **Multiply by Input Alpha** (on by default) trims the matte to
   your mask, instantly.
 
-The alpha has to come with the untouched picture: the plugin uses the picture coming
-in as the model's input, so don't cut it out (premultiply) before the node.
+The simplest way is the Subject Mask input:
+
+```
+Loader1 ───────────────────────────────→ LTX Alpha Gen (yellow)
+   └→ MagicMask1 (or a B-Spline) ───────→ LTX Alpha Gen (green Subject Mask)
+```
+
+With a Subject Mask or an Occlusion Mask connected, Process first has Fusion draw the node
+over the range to read the frames and their masks (Fusion gives a mask input only at the
+frame on screen otherwise), then starts the mattes by itself. Don't play or scrub until
+Status says "Processing". Each Process reads them again, so a changed mask is never missed.
+
+The other way, the alpha of the picture, also works (comps made before the Subject Mask
+input use it). The alpha has to come with the untouched picture: the plugin uses the
+picture coming in as the model's input, so don't cut it out (premultiply) before the node.
 
 ```
 Loader1 ─────────────────────── Background ┐
@@ -174,7 +189,7 @@ Loader1 ─────────────────────── Ba
 1. Magic Mask the subject. A quick, rough mask is fine for the guide.
 2. **MatteControl:** Background = the original picture, Foreground = the mask.
    Matte: Combine **Combine Alpha**, Combine Op **Copy**, **Post-Multiply Image off**.
-   (Check with the viewer's colour channels: the whole picture should be there, not
+   (Check with the viewer's color channels: the whole picture should be there, not
    black around the subject.)
 3. Press Process. **Model Crop** shows the crop size, for example "Crop 1280x1024".
 
@@ -186,7 +201,7 @@ work.
 closer to the camera than your subject, in front of it: a person walking past, an arm,
 a pole. The guide reaches a little past your mask, so where that object overlaps the
 subject, the model can matte a strip of it. Connect a mask of the object in front (a
-second Magic Mask) to the Occlusion Mask input: it is taken out of the guide, and cut
+second Magic Mask) to the Occlusion Mask input (the third input, pink in Fusion): it is taken out of the guide, and cut
 from the matte where it is solid. The soft edge between the two stays the model's. The
 input is on the node in Fusion Studio and on Resolve's Fusion page.
 
@@ -205,7 +220,7 @@ without a Resize, as long as the crop is no bigger than about an HD frame in are
 
 | Control | What it does |
 |---|---|
-| Process | Makes mattes for every frame of the comp, or the render range in Fusion Studio. |
+| Process | Makes mattes for every frame of the comp, the render range in Fusion Studio, or the frames between [Render Start and Render End](#part-of-a-long-shot). |
 | Status | What the node is doing, or why it stopped. |
 | Output | **Source + Matte Alpha** (default): the picture with the matte in its alpha. **Matte**: the matte in RGB and alpha. **Overlay**: the picture with the matte in magenta, to check it. **Pixel Spread + Matte Alpha**: like Source + Matte Alpha, but the contaminated edge pixels (where the old background shows through hair, motion blur and soft edges) get the subject's own colour, spread out from its solid part, so no colour or detail of the old background comes along into a new one. |
 | Post-Multiply Image | On (default): the picture is multiplied by the matte, ready for a Merge. Off: the picture untouched. |
@@ -220,11 +235,22 @@ None of these except Process needs reprocessing.
 Pixel Spread has no detail of its own in soft edges: thin hair strands and motion-blurred
 edges carry the subject's smooth colour, with their shape coming from the matte.
 
+**Render Range and Saved Output** (see [Part of a long shot](#part-of-a-long-shot))
+
+| Control | What it does |
+|---|---|
+| Render Start, Render End | Process makes mattes for these frames only. 0 means from the start or to the end. Resolve's yellow render range bars don't limit Process; Fusion Studio's render range does, and these narrow it further. |
+| Set Render Start, Set Render End | Take the frame on screen. |
+| Save After Process | Save by itself when the mattes are done. On for new nodes; off in comps saved before. Untick it while trying out settings: each Process saves a new version and adds new tools. |
+| Save | **Matte Only** (default): small files, and the picture stays live. **Picture + Matte**: what the node puts out, in one Loader. Choose it for Pixel Spread, whose edge colors are in the picture. |
+| Save Output | Saves the render range as an EXR sequence and adds a Loader that plays it at exactly those frames, with Matte Only also a Matte Control that cuts your picture out with it. Each save is a new version. |
+| Stop Saving | Ends a save that is running. Nothing is kept of it. |
+| Output Folder | Where the files go. **ProjectMedia:** is the project's media location in Resolve, **Comp:** is the comp's folder in Fusion Studio. A full path works too. |
+
 **Speed and Quality** (the defaults are fine)
 
 | Control | What it does |
 |---|---|
-| First Frame, Last Frame | Resolve only: process just these frames, to try a short section first. 0 means from the start or to the end. Resolve's yellow render range bars don't limit Process; in Fusion Studio they do, so it doesn't have these. |
 | Chunk Size | **Auto** (default; leave it there), **Half (73)** or **Quarter (33)** frames per model run. Auto picks the longest that fits your Mac's memory: up to 145 frames for small pictures, 73 at HD. Shorter chunks need less memory, but join at more seams. |
 | Crop Scale | With an input alpha: **Off** (default), **2x** or **3x**. Scales the crop up for the model and the matte back down, for more edge detail on small or distant subjects ([Guided ROI](#choosing-the-subject-guided-roi)). A crop that would end up bigger than HD is scaled less. Needs Process. |
 | Weights | How the model is held in memory. **Auto** (default; leave it there) uses **16-bit**, the reference quality, when the clip fits your Mac's memory. If it doesn't, Auto uses 16-bit without the model's sound part (about 13 GB less; edges can come out a little harder on motion-blurred or soft pictures), and if that doesn't fit either, **8-bit** (less than half the memory of 16-bit, close to it in quality, but about 40% slower on M1 Macs). Auto decides from your Mac's size, not from what happens to be free, so a shot comes out the same each time. 8-bit mattes are kept apart from 16-bit ones in the cache. |
@@ -241,6 +267,7 @@ edges carry the subject's smooth colour, with their shape coming from the matte.
 | Multiply by Input Alpha | Trims the matte to the input alpha. Instant. On by default. |
 | Guide With Alpha | The input alpha steers the model to that subject. On for new nodes. Needs Process. |
 | Guide Grow | How far the guide reaches past your mask, in pixels at HD (default 20), so hair outside a tight mask is still matted. Lower it when the subject is next to someone else. Needs Process. |
+| Subject Mask (input) | Green. A mask of your subject (white = subject): used in place of the picture's alpha for the crop, the guide and Multiply by Input Alpha. Optional. |
 | Occlusion Mask (input) | A mask of an object closer to the camera, in front of the subject: taken out of the guide and cut from the matte where it is solid. |
 | Crop Margin | Extra pixels of context around the alpha's area (default 64). Raise it if the matte is cut off in a straight line at the crop edge. Needs Process. |
 
@@ -254,6 +281,31 @@ recently used mattes go first, and mattes unused for 30 days are deleted too.
 
 **Refresh** is rarely needed: if the viewer still shows MAKING MAGIC after a job has
 finished, it picks up the new mattes without reprocessing.
+
+## Part of a long shot
+
+When only part of a shot needs a matte, process just that part and use it from files, so the
+rest of the shot still renders:
+
+1. Go to the first frame you need and press **Set Render Start**, then to the last and
+   press **Set Render End**.
+2. Press **Process**. With **Save After Process** ticked, the matte is saved when it is done.
+   With it off, check the matte, set the Alpha Clips, and press **Save Output**.
+
+Fusion renders those frames once. The files are numbered like the comp. To the left of the node,
+a little lower, a Loader appears, holding exactly those frames, going into a **Matte Control** that also takes the picture
+coming into the node. Use the Matte Control in place of the node: its picture is still live, so
+color changes upstream come through. Its Combine setting is keyed, so it uses the matte on the
+saved frames and is clear (empty) on all others, and nothing stops the render. If you move the
+Loader in time, move those four keys with it.
+
+With Save on **Picture + Matte** there is only the Loader, with the cut-out picture in it. The
+files are much larger (about 18 times on a test shot).
+
+Don't play or scrub until Status says it is saved. Save Output works on the Fusion page and in
+Fusion Studio, not on the Edit and Color pages. In Resolve it needs Preferences > System >
+General > External scripting on Local. If only the Loader can't be added, the files are still
+saved and Status says where.
 
 ## Check your renders: frames without a matte
 
@@ -291,10 +343,10 @@ The plugin also works as an effect on these pages.
 
 The Fusion page works on source frames, not edit frames. A clip shot at 120 fps in a
 24 fps timeline has about 5 source frames per edit frame: a 21-frame clip was 101 frames
-to process. Check the frame count in Status, and use First Frame and Last Frame to try
+to process. Check the frame count in Status, and use Render Start and Render End to try
 a section first.
 
-Mattes from an earlier First/Last Frame range stay in the cache, but two ranges
+Mattes from an earlier Render Start/End range stay in the cache, but two ranges
 processed separately aren't blended where they meet. For a finished shot, process the
 whole shot at once.
 
