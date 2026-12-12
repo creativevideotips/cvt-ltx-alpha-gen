@@ -11,9 +11,9 @@ port, not made or endorsed by Lightricks or Blackmagic Design.
 
 ## Download
 
-### [Download the installer: LTXAlphaGen-1.72.pkg](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.72/LTXAlphaGen-1.72.pkg)
+### [Download the installer: LTXAlphaGen-1.73.pkg](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.73/LTXAlphaGen-1.73.pkg)
 
-### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.72/LTX_Alpha_Gen_Guide.pdf)
+### [Download the guide (PDF)](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/download/v1.73/LTX_Alpha_Gen_Guide.pdf)
 
 These links download the files straight away. You won't find the installer in the list of code files above: GitHub keeps it on the [Releases page](https://github.com/creativevideotips/cvt-ltx-alpha-gen/releases/latest), under **Assets**. The installer is only the plugin, and you also need to [download the models](#setup-download-the-models).
 

@@ -77,7 +77,7 @@ comp.BezierSpline = function()
   end} end} end}
 end
 local app = {GetCompList = function() return {comp} end, GetCurrentComp = function() return comp end, TIME_UNDEFINED = -1}
-bmd = {scriptapp = function() return app end}
+bmd = {scriptapp = function() return app end, wait = function() end}
 DUMP = function()
   for _, t in ipairs(tools) do
     local keys = {"XOffset", "YOffset", "XSize", "YSize"}
@@ -238,6 +238,10 @@ class Fusion(unittest.TestCase):
         self.assertLess(out.index("RENDER ofx 1001 1123 true"), out.index("SET ofx.saveToken "))
         # cvt1.72: the comp's render range (1-9 in the mock) is put back after the render
         self.assertLess(out.index("CALL Unlock"), out.index("ATTRS 1-9"))
+        # cvt1.73: watched for a second afterwards (Fusion Studio moves them late); in Resolve the playhead is synced
+        self.assertIn("bmd.wait(0.1)", fusion_link.render_lua("fusion", "abc", "t1-0", 1001, 1123))
+        self.assertNotIn("GetCurrentVideoItem", fusion_link.render_lua("fusion", "abc", "t1-0", 1001, 1123))
+        self.assertIn("GetCurrentVideoItem", fusion_link.render_lua("resolve", "abc", "t1-0", 1001, 1123))
         out = self.lua(fusion_link.abort_lua("fusion", "abc"))
         self.assertEqual([x for x in out if x.startswith("CALL")], ["CALL AbortRender", "CALL Unlock"])
 

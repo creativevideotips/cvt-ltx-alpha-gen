@@ -471,3 +471,13 @@ about Flame, Linux or NVIDIA, that part does not apply here.
   are put back. Fusion left them at the rendered frames (Fusion Studio 2026-12-12: 1001-1066 became 1020-1036, and the
   next Process with Render Start/End at 0 would have covered only those; in Resolve the playhead moved). Tested on
   cvt1.71 in Fusion Studio: one press with the Subject Mask, and the Occlusion Mask empty in the saved matte.
+- cvt1.73: the playhead and the render range now really stay where they were after Save Output and the mask reading.
+  cvt1.72 put them back right after the render, but Fusion Studio moves both again about 0.1 s after the render has
+  returned (measured with LTX Inpaint Still 2026-12-12), and in Resolve the next timeline call pulled the comp to the
+  playhead the render had moved. The render script now asks Resolve for the current item before putting the frame back,
+  and in both apps watches the frame and range for a second, putting them back each time they move (the same code as
+  LTX Inpaint Still cvt1.33 and Inpaint Video cvt1.19).
+  Tested in Fusion Studio 2026-12-12 with the node in the viewer, playhead on 1008: the 1.72 script left it on the
+  last frame read (1005), 1.73 kept 1008 and the range 1001-1009, one and three seconds after the render.
+  In Resolve (2026-12-12, node in the viewer, playhead 1066, range 1001-1096): the 1.72 script left the playhead on
+  1035 after reading 1030-1035; 1.73 kept 1066 and the range, also after the next GetCurrentVideoItem.
