@@ -481,3 +481,11 @@ about Flame, Linux or NVIDIA, that part does not apply here.
   last frame read (1005), 1.73 kept 1008 and the range 1001-1009, one and three seconds after the render.
   In Resolve (2026-12-12, node in the viewer, playhead 1066, range 1001-1096): the 1.72 script left the playhead on
   1035 after reading 1030-1035; 1.73 kept 1066 and the range, also after the next GetCurrentVideoItem.
+- cvt1.74 (2026-12-29): the reference frames could reach the model with wrong values. Cause: the LTX runtime's
+  encoder averages channels in groups of 1, and torch's mean over a dimension of size 1 on "mps" can return leftover
+  memory. `ltxag_worker/encoder.py` repair() skips that average in our process (the shared runtime is not changed); the
+  same file is in LTX Extend Edit. A/B outside a host, HD, 2 x 33 frames, 16-bit, one seed: every
+  reference latent differed; the mattes differ at edges, glass and small gaps (0.3 to 0.4 % of pixels by more than 0.1,
+  mean 0.001), no ghost seen. Time and memory unchanged. Only the one-piece encode was wrong in tests, not 640 px tiles.
+  Installed and tested the same day in Fusion Studio (12 frames) and on Resolve's Fusion page (11 frames), HD plate:
+  clean mattes, saved and loaded back by the node.
